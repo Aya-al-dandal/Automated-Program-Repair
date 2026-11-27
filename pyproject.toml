@@ -6,7 +6,6 @@ build-backend = "setuptools.build_meta"
 name = "apr-pipeline"
 version = "0.1.0"
 description = "Automated Program Repair and Test Generation: A Validated Pipeline for Python"
-readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 
