@@ -32,13 +32,16 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 
-from apr.contracts.ids import JobId
+from apr.contracts.ids import JobId, StageId
 from apr.contracts.jobs import JobState, JobStatus, Verdict
 from apr.jobs.store import (
     ClaimGrant,
+    InvalidTransitionError,
     JobAlreadyExistsError,
     JobNotFoundError,
     JobRecord,
+    LeaseExpiredError,
+    StaleClaimError,
 )
 
 Clock = Callable[[], datetime]
@@ -157,7 +160,11 @@ class SQLiteJobStore:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(_SCHEMA)
 
-    def _load_record(self, conn: sqlite3.Connection, job_id: JobId) -> JobRecord:
+    def _load_record(
+        self,
+        conn: sqlite3.Connection,
+        job_id: JobId,
+    ) -> JobRecord:
         """Read one job through JobRecord, or raise JobNotFoundError."""
         row = conn.execute(
             "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
@@ -267,6 +274,228 @@ class SQLiteJobStore:
 
                 conn.execute("COMMIT")
                 return grant
+
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def renew_lease(
+        self,
+        job_id: JobId,
+        *,
+        fencing_token: int,
+        lease_seconds: float,
+    ) -> ClaimGrant:
+        """Extend the current worker's lease without changing its token."""
+        _check_job_id(job_id)
+
+        if (
+            not isinstance(fencing_token, int)
+            or isinstance(fencing_token, bool)
+        ):
+            raise TypeError("fencing_token must be an integer")
+
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be at least 1")
+
+        if isinstance(lease_seconds, bool) or not isinstance(
+            lease_seconds, (int, float)
+        ):
+            raise TypeError("lease_seconds must be a number")
+
+        if not math.isfinite(lease_seconds):
+            raise ValueError("lease_seconds must be finite")
+
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be greater than zero")
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            try:
+                record = self._load_record(conn, job_id)
+
+                if record.fencing_token != fencing_token:
+                    raise StaleClaimError(
+                        f"fencing token {fencing_token} is not current "
+                        f"for job {job_id!r}"
+                    )
+
+                if record.state is not JobState.RUNNING:
+                    raise InvalidTransitionError(
+                        f"job {job_id!r} is not RUNNING"
+                    )
+
+                now = _to_utc(self._clock())
+
+                if record.lease_expires_at <= now:
+                    raise LeaseExpiredError(
+                        f"lease for job {job_id!r} has expired"
+                    )
+
+                new_expiry = now + timedelta(seconds=lease_seconds)
+
+                grant = ClaimGrant(
+                    job_id=job_id,
+                    worker_id=record.worker_id,
+                    fencing_token=record.fencing_token,
+                    lease_expires_at=new_expiry,
+                )
+
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET lease_expires_at = ?
+                    WHERE job_id = ?
+                    """,
+                    (_format_time(new_expiry), job_id),
+                )
+
+                conn.execute("COMMIT")
+                return grant
+
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def set_current_stage(
+        self,
+        job_id: JobId,
+        *,
+        fencing_token: int,
+        stage_id: StageId,
+    ) -> JobStatus:
+        """Set the current stage for the worker holding the current claim."""
+        _check_job_id(job_id)
+
+        if (
+            not isinstance(fencing_token, int)
+            or isinstance(fencing_token, bool)
+        ):
+            raise TypeError("fencing_token must be an integer")
+
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be at least 1")
+
+        if not isinstance(stage_id, str):
+            raise TypeError("stage_id must be a string")
+
+        if not stage_id:
+            raise ValueError("stage_id must not be empty")
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            try:
+                record = self._load_record(conn, job_id)
+
+                if record.fencing_token != fencing_token:
+                    raise StaleClaimError(
+                        f"fencing token {fencing_token} is not current "
+                        f"for job {job_id!r}"
+                    )
+
+                if record.state is not JobState.RUNNING:
+                    raise InvalidTransitionError(
+                        f"job {job_id!r} is not RUNNING"
+                    )
+
+                now = _to_utc(self._clock())
+
+                if record.lease_expires_at <= now:
+                    raise LeaseExpiredError(
+                        f"lease for job {job_id!r} has expired"
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET current_stage = ?
+                    WHERE job_id = ?
+                    """,
+                    (stage_id, job_id),
+                )
+
+                updated_record = self._load_record(conn, job_id)
+
+                conn.execute("COMMIT")
+                return updated_record.to_status()
+
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def mark_stage_completed(
+        self,
+        job_id: JobId,
+        *,
+        fencing_token: int,
+        stage_id: StageId,
+    ) -> JobStatus:
+        """Record that the current stage has finished."""
+        _check_job_id(job_id)
+
+        if (
+            not isinstance(fencing_token, int)
+            or isinstance(fencing_token, bool)
+        ):
+            raise TypeError("fencing_token must be an integer")
+
+        if fencing_token < 1:
+            raise ValueError("fencing_token must be at least 1")
+
+        if not isinstance(stage_id, str):
+            raise TypeError("stage_id must be a string")
+
+        if not stage_id:
+            raise ValueError("stage_id must not be empty")
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            try:
+                record = self._load_record(conn, job_id)
+
+                if record.fencing_token != fencing_token:
+                    raise StaleClaimError(
+                        f"fencing token {fencing_token} is not current "
+                        f"for job {job_id!r}"
+                    )
+
+                if record.state is not JobState.RUNNING:
+                    raise InvalidTransitionError(
+                        f"job {job_id!r} is not RUNNING"
+                    )
+
+                now = _to_utc(self._clock())
+
+                if record.lease_expires_at <= now:
+                    raise LeaseExpiredError(
+                        f"lease for job {job_id!r} has expired"
+                    )
+
+                if record.current_stage != stage_id:
+                    raise InvalidTransitionError(
+                        "stage_id must match the current stage"
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET current_stage = NULL,
+                        last_completed_stage = ?
+                    WHERE job_id = ?
+                    """,
+                    (stage_id, job_id),
+                )
+
+                updated_record = self._load_record(conn, job_id)
+
+                conn.execute("COMMIT")
+                return updated_record.to_status()
 
             except Exception:
                 if conn.in_transaction:
