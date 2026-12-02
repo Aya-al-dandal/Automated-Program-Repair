@@ -402,12 +402,7 @@ class SQLiteJobStore:
                         f"job {job_id!r} is not RUNNING"
                     )
 
-                now = _to_utc(self._clock())
-
-                if record.lease_expires_at <= now:
-                    raise LeaseExpiredError(
-                        f"lease for job {job_id!r} has expired"
-                    )
+                
 
                 conn.execute(
                     """
@@ -470,12 +465,9 @@ class SQLiteJobStore:
                         f"job {job_id!r} is not RUNNING"
                     )
 
-                now = _to_utc(self._clock())
-
-                if record.lease_expires_at <= now:
-                    raise LeaseExpiredError(
-                        f"lease for job {job_id!r} has expired"
-                    )
+                
+                 
+                
 
                 if record.current_stage != stage_id:
                     raise InvalidTransitionError(
@@ -490,6 +482,116 @@ class SQLiteJobStore:
                     WHERE job_id = ?
                     """,
                     (stage_id, job_id),
+                )
+
+                updated_record = self._load_record(conn, job_id)
+
+                conn.execute("COMMIT")
+                return updated_record.to_status()
+
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+            
+            
+    def complete(
+        self,
+        job_id: JobId,
+        *,
+        fencing_token: int,
+        verdict: Verdict,
+    ) -> JobStatus:
+        """Finish the job as COMPLETED with a verdict."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            try:
+                record = self._load_record(conn, job_id)
+
+                if record.fencing_token != fencing_token:
+                    raise StaleClaimError(
+                        f"fencing token {fencing_token} is not current "
+                        f"for job {job_id!r}"
+                    )
+
+                if record.state is not JobState.RUNNING:
+                    raise InvalidTransitionError(
+                        f"cannot complete job {job_id!r} "
+                        f"from state {record.state.value}"
+                    )
+                if record.current_stage is not None:
+                    raise InvalidTransitionError(
+                        f"cannot complete job {job_id!r} "
+                        f"while stage {record.current_stage!r} is active"
+                    )
+
+                
+
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET state = ?,
+                        verdict = ?,
+                        worker_id = NULL,
+                        lease_expires_at = NULL
+                    WHERE job_id = ?
+                    """,
+                    (JobState.COMPLETED.value, verdict.value, job_id),
+                )
+
+                updated_record = self._load_record(conn, job_id)
+
+                conn.execute("COMMIT")
+                return updated_record.to_status()
+
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    
+    def fail(
+        self,
+        job_id: JobId,
+        *,
+        fencing_token: int,
+        error: Mapping[str, str],
+    ) -> JobStatus:
+        """Finish the job as FAILED after a final technical error."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+
+            try:
+                record = self._load_record(conn, job_id)
+
+                if record.fencing_token != fencing_token:
+                    raise StaleClaimError(
+                        f"fencing token {fencing_token} is not current "
+                        f"for job {job_id!r}"
+                    )
+
+                if record.state is not JobState.RUNNING:
+                    raise InvalidTransitionError(
+                        f"cannot fail job {job_id!r} "
+                        f"from state {record.state.value}"
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE jobs
+                    SET state = ?,
+                        error = ?,
+                        verdict = NULL,
+                        worker_id = NULL,
+                        lease_expires_at = NULL
+                    WHERE job_id = ?
+                    """,
+                    (
+                        JobState.FAILED.value,
+                        json.dumps(dict(error)),
+                        job_id,
+                    ),
                 )
 
                 updated_record = self._load_record(conn, job_id)

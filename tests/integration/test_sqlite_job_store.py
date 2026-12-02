@@ -1,4 +1,3 @@
-
 import sqlite3
 
 import pytest
@@ -704,9 +703,7 @@ def test_set_current_stage_updates_job(store):
     assert status.last_completed_stage is None
 
 
-def test_set_current_stage_rejects_expired_lease(store, clock):
-    from apr.jobs.store import LeaseExpiredError
-
+def test_set_current_stage_allows_expired_lease_without_new_claim(store, clock):
     store.create("expired-stage-job")
 
     grant = store.claim(
@@ -715,14 +712,20 @@ def test_set_current_stage_rejects_expired_lease(store, clock):
         lease_seconds=30,
     )
 
+    assert grant is not None
+
+    # The lease expires, but no other worker claims the job.
     clock.advance(30)
 
-    with pytest.raises(LeaseExpiredError):
-        store.set_current_stage(
-            "expired-stage-job",
-            fencing_token=grant.fencing_token,
-            stage_id="CONTEXT_RETRIEVAL",
-        )
+    status = store.set_current_stage(
+        "expired-stage-job",
+        fencing_token=grant.fencing_token,
+        stage_id="CONTEXT_RETRIEVAL",
+    )
+
+    assert status.state is JobState.RUNNING
+    assert status.current_stage == "CONTEXT_RETRIEVAL"
+    assert status.last_completed_stage is None
 
 
 def test_set_current_stage_rejects_stale_worker(store, clock):
@@ -882,9 +885,7 @@ def test_mark_stage_completed_rejects_different_stage(store):
     assert status.last_completed_stage is None
 
 
-def test_mark_stage_completed_rejects_expired_lease(store, clock):
-    from apr.jobs.store import LeaseExpiredError
-
+def test_mark_stage_completed_allows_expired_lease_without_new_claim(store, clock):
     store.create("expired-completion-job")
 
     grant = store.claim(
@@ -901,19 +902,18 @@ def test_mark_stage_completed_rejects_expired_lease(store, clock):
         stage_id="CONTEXT_RETRIEVAL",
     )
 
+    # The lease expires, but no other worker claims the job.
     clock.advance(30)
 
-    with pytest.raises(LeaseExpiredError):
-        store.mark_stage_completed(
-            "expired-completion-job",
-            fencing_token=grant.fencing_token,
-            stage_id="CONTEXT_RETRIEVAL",
-        )
+    status = store.mark_stage_completed(
+        "expired-completion-job",
+        fencing_token=grant.fencing_token,
+        stage_id="CONTEXT_RETRIEVAL",
+    )
 
-    status = store.get("expired-completion-job")
-
-    assert status.current_stage == "CONTEXT_RETRIEVAL"
-    assert status.last_completed_stage is None
+    assert status.state is JobState.RUNNING
+    assert status.current_stage is None
+    assert status.last_completed_stage == "CONTEXT_RETRIEVAL"
 
 
 def test_mark_stage_completed_rejects_stale_worker(store, clock):
