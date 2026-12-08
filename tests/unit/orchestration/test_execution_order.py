@@ -1,3 +1,8 @@
+import pytest
+
+from apr.orchestration.default_pipeline import (
+    build_default_pipeline_definition,
+)
 from apr.orchestration.definition import (
     PipelineDefinition,
     StageDefinition,
@@ -66,3 +71,19 @@ def test_enabled_optional_stage_runs_before_its_dependent():
     assert set(order) == {"S2", "S6", "S7", "S8"}
     assert order.index("S7") < order.index("S8")
     assert order.index("S2") < order.index("S7")
+
+
+@pytest.mark.parametrize("enabled", [(), ("S7",)])
+def test_default_pipeline_execution_order_matches_active_stages(enabled):
+    definition = build_default_pipeline_definition(
+        enabled_optional_stages=enabled
+    )
+    order = definition.execution_order
+
+    assert len(order) == len(definition.active_stage_ids)
+    assert set(order) == set(definition.active_stage_ids)
+    assert len(order) == len(set(order))
+
+    for stage_id in order:
+        for dependency in definition.dependencies_for(stage_id):
+            assert order.index(dependency) < order.index(stage_id)
