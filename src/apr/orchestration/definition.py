@@ -189,6 +189,32 @@ class PipelineDefinition:
             if not stage.optional or stage.stage_id in enabled
         )
 
+    @property
+    def execution_order(self) -> tuple[str, ...]:
+        active = self.active_stage_ids
+
+        remaining = {
+            stage_id: set(self.dependencies_for(stage_id))
+            for stage_id in active
+        }
+        ready = [
+            stage_id for stage_id in active if not remaining[stage_id]
+        ]
+        order = []
+
+        while ready:
+            stage_id = ready.pop(0)
+            order.append(stage_id)
+
+            for other in active:
+                if stage_id in remaining[other]:
+                    remaining[other].remove(stage_id)
+
+                    if not remaining[other]:
+                        ready.append(other)
+
+        return tuple(order)
+
     def _validate_active_dependencies(self) -> None:
         active = set(self.active_stage_ids)
 
