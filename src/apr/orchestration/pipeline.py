@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 
 from apr.contracts.stages import Stage, StageContext, StageResult
 from apr.jobs.store import JobStore
+from apr.orchestration.definition import PipelineDefinition
 
 
 class PipelineOrchestrator:
@@ -17,7 +18,7 @@ class PipelineOrchestrator:
         self,
         *,
         stages: Mapping[str, Stage],
-        stage_order: Sequence[str],
+        definition: PipelineDefinition,
         job_store: JobStore,
         lease_seconds: float,
     ) -> None:
@@ -27,20 +28,13 @@ class PipelineOrchestrator:
         if not stages:
             raise ValueError("stages must not be empty")
 
-        if not isinstance(stage_order, Sequence) or isinstance(
-            stage_order, (str, bytes)
-        ):
-            raise TypeError("stage_order must be a sequence")
+        if not isinstance(definition, PipelineDefinition):
+            raise TypeError("definition must be a PipelineDefinition")
 
-        if not stage_order:
-            raise ValueError("stage_order must not be empty")
-
-        if len(stage_order) != len(set(stage_order)):
-            raise ValueError("stage_order must not contain duplicates")
-
-        if set(stage_order) != set(stages):
+        if set(definition.execution_order) != set(stages):
             raise ValueError(
-                "stage_order must contain exactly the stage IDs in stages"
+                "stages must contain exactly the stage IDs of the "
+                "pipeline's execution order"
             )
 
         if not isinstance(job_store, JobStore):
@@ -55,7 +49,7 @@ class PipelineOrchestrator:
             raise ValueError("lease_seconds must be finite and greater than zero")
 
         self._stages = dict(stages)
-        self._stage_order = tuple(stage_order)
+        self._stage_order = definition.execution_order
         self._job_store = job_store
         self._lease_seconds = lease_seconds
 
