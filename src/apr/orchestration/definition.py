@@ -203,7 +203,8 @@ class PipelineDefinition:
         order = []
 
         while ready:
-            stage_id = ready.pop(0)
+            stage_id = min(ready, key=active.index)
+            ready.remove(stage_id)
             order.append(stage_id)
 
             for other in active:
