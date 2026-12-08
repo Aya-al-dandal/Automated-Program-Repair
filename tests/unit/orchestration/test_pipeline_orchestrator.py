@@ -6,6 +6,10 @@ from apr.contracts.artefacts import ArtefactRef
 from apr.contracts.stages import StageResult
 from apr.jobs.store import ClaimGrant, JobStore
 from apr.orchestration import PipelineOrchestrator
+from apr.orchestration.definition import (
+    PipelineDefinition,
+    StageDefinition,
+)
 
 
 class RecordingStage:
@@ -63,12 +67,21 @@ def test_orchestrator_runs_stages_in_order_and_passes_previous_outputs():
         ),
     )
 
+    # S10 is declared before S9, so the execution order cannot be
+    # read off the declaration order; it must come from the dependencies.
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="S10", dependencies=("S9",)),
+            StageDefinition(stage_id="S9"),
+        ),
+    )
+
     orchestrator = PipelineOrchestrator(
         stages={
             "S9": s9,
             "S10": s10,
         },
-        stage_order=("S9", "S10"),
+        definition=definition,
         job_store=job_store,
         lease_seconds=lease_seconds,
     )
