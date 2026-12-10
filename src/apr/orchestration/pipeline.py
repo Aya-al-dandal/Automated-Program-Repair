@@ -98,6 +98,11 @@ class PipelineOrchestrator:
 
             try:
                 result = self._stages[stage_id].run(context)
+
+                if not isinstance(result, StageResult):
+                    raise TypeError(
+                        f"Stage {stage_id!r} must return a StageResult"
+                    )
             except PermanentStageError as error:
                 self._job_store.fail(
                     job_id,
@@ -119,11 +124,6 @@ class PipelineOrchestrator:
                     },
                 )
                 return
-
-            if not isinstance(result, StageResult):
-                raise TypeError(
-                    f"Stage {stage_id!r} must return a StageResult"
-                )
 
             outputs_by_stage[stage_id] = tuple(result.outputs)
 
