@@ -1,60 +1,62 @@
-# Rawaa implementation notes
+# R A W A A — Implementation Notes
 
-## Scope and ownership
+## Ownership and scope
 
-This branch implements the responsibilities assigned to Rawaa: repository
-input/preparation, repository structure analysis, static analysis evidence,
-existing-test discovery/execution, coverage evidence, evidence-graph
-construction, and patch application.
+This branch contains implementation work for the responsibilities assigned to Rawaa:
+repository input and preparation, repository structure analysis, static-analysis evidence,
+test discovery and execution, coverage evidence, evidence-graph construction, and patch
+application. These internal responsibility labels are not replacements for the project's
+official pipeline stage identifiers.
 
-The S1/S2/S3/S4/S5/S8/S16 labels in the team task distribution are ownership
-labels, not a replacement for official pipeline numbering. The requirements
-document describes the official pipeline as S0-S7, while the repository has a
-separate internal stage registry. This branch starts with reusable services
-and does not register a stage or change shared orchestration contracts without
-an agreed integration interface.
+The implementation must remain compatible with the shared contracts in
+\`src/apr/contracts/\`. In particular, stages use \`StageContext\`, \`StageResult\`,
+\`ArtefactRef\`, and the injected \`ArtefactStore\`; they raise the agreed stage exceptions for
+technical failures. A component must not invoke another pipeline stage or control pipeline
+loops.
 
-## Implemented in this change
+## Responsibility-to-project mapping
 
-The function apr.repository.intake.inspect_repository() performs bounded,
-read-only inspection of a local Git checkout. It records the canonical
-repository root, current HEAD, working-tree state, tracked and non-ignored
-untracked files, file sizes, and SHA-256 digests. It identifies Python files.
+| Rawaa responsibility | Scope in this branch | Relationship to official pipeline |
+|---|---|---|
+| S1 — Repository Input and Preparation | Validate and inspect a local Git checkout without executing its code | Supports official S0 intake and later evidence collection |
+| S2 — Repository Structure Analysis | Parse Python modules with AST; collect symbols, imports, and calls | Supports official S2 localization/retrieval |
+| S3 — Static Analysis and Initial Evidence | Planned next: structured Ruff/Pyright/traceback evidence | Supports official S1 evidence collection |
+| S4 — Test Discovery and Execution | Planned next: isolated test discovery/execution boundary | Supports official S1 evidence and official S4 reproduction-test workflow |
+| S5 — Coverage and Execution Evidence | Planned next: coverage and baseline evidence | Supports official S1 evidence and official S6 verification |
+| S8 — Evidence Graph Construction | Planned: repository/evidence graph with provenance | Supports official S2 localization and retrieval |
+| S16 — Patch Application | Planned: constrained patch application behind agreed boundaries | Supports official S5 patch generation and official S6 verification |
 
-Safety limits reject excessive file counts and oversized files. Symlinks and
-paths resolving outside the checkout are rejected. Repository source files
-are never executed.
+The project pipeline remains the fixed official sequence S0–S7 with bounded feedback loops.
+The internal Rawaa labels above describe team ownership only.
 
-## Inputs and outputs
+## Implemented in this branch
 
-Input: local repository-root path, optional file-count and per-file-size
-limits, and an injectable Git command runner for deterministic unit tests.
+### Repository intake
 
-Output: immutable RepositoryInspection and RepositoryFile records. Technical
-errors use the existing PermanentStageError and TransientStageError types.
-No shared contract is modified.
+\`apr.repository.intake.inspect_repository\` performs read-only inspection of a local Git
+checkout. It records HEAD, dirty state, tracked and non-ignored untracked files, file sizes,
+and SHA-256 hashes. It rejects unsafe paths, symlinks, excessive file counts, and oversized
+files. It does not execute repository code.
 
-## Next implementation slices
+### Repository structure analysis
 
-1. Repository structure: Python AST inventory, module/import relationships,
-   symbols, and call edges with source locations.
-2. Static evidence: normalized Ruff/Pyright findings with tool/rule/line
-   provenance; tool execution behind an injectable runner.
-3. Existing tests: pytest discovery and execution result parsing, separate
-   from generated tests.
-4. Coverage: line/branch summary tied to the exact repository revision/test run.
-5. Evidence graph: typed nodes/edges retaining evidence identifiers/provenance.
-6. Patch application: constrained function-level patching with pre/post
-   validation. Integration with the team's S15/S17 boundary must be agreed
-   before connecting it to the shared pipeline.
+\`apr.repository.structure.analyze_repository_structure\` parses only Python files listed by
+the intake inspection. It collects module paths, classes, functions, imports, and call
+references. Syntax/encoding failures are returned as structured parse-failure records, so
+one malformed Python file does not prevent analysis of other files. The analyzer uses
+\`ast.parse\`; it does not import or execute inspected code.
 
-## Local verification
+## Testing
 
-    python -m pip install -e ".[dev]"
-    python -m pytest tests/unit/repository -q
+Run the repository unit tests from the project root:
 
-The GitHub branch update does not execute Python tests. Record actual local
-pytest output before describing this implementation as test-passing.
+\`\`\`powershell
+python -m pip install -e ".[dev]"
+python -m pytest tests/unit/repository -q
+\`\`\`
+
+Tests are designed to use fake Git commands and temporary files. They do not require Docker,
+network access, RabbitMQ, or Celery.
 
 ---
 
