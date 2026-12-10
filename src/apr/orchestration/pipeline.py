@@ -49,6 +49,7 @@ class PipelineOrchestrator:
             raise ValueError("lease_seconds must be finite and greater than zero")
 
         self._stages = dict(stages)
+        self._definition = definition
         self._stage_order = definition.execution_order
         self._job_store = job_store
         self._lease_seconds = lease_seconds
@@ -69,8 +70,8 @@ class PipelineOrchestrator:
 
         fencing_token = grant.fencing_token
 
-        # References to artefacts produced by earlier stages.
-        available_inputs = {}
+        # Artefacts produced so far, kept separately per stage.
+        outputs_by_stage = {}
 
         for stage_id in self._stage_order:
             self._job_store.set_current_stage(
@@ -79,11 +80,19 @@ class PipelineOrchestrator:
                 stage_id=stage_id,
             )
 
+            # Only the outputs of the stage's declared dependencies.
+            stage_inputs = {}
+
+            for dependency in self._definition.dependencies_for(stage_id):
+                for artefact_ref in outputs_by_stage[dependency]:
+                    key = f"{artefact_ref.stage_id}.{artefact_ref.name}"
+                    stage_inputs[key] = artefact_ref
+
             context = StageContext(
                 job_id=job_id,
                 stage_id=stage_id,
                 iteration=0,
-                inputs=available_inputs,
+                inputs=stage_inputs,
             )
 
             result = self._stages[stage_id].run(context)
@@ -93,10 +102,7 @@ class PipelineOrchestrator:
                     f"Stage {stage_id!r} must return a StageResult"
                 )
 
-            # Make this stage's outputs available to subsequent stages.
-            for artefact_ref in result.outputs:
-                key = f"{artefact_ref.stage_id}.{artefact_ref.name}"
-                available_inputs[key] = artefact_ref
+            outputs_by_stage[stage_id] = tuple(result.outputs)
 
             self._job_store.mark_stage_completed(
                 job_id,
