@@ -6,7 +6,12 @@ import pytest
 from apr.contracts.artefacts import ArtefactRef
 from apr.contracts.errors import PermanentStageError, TransientStageError
 from apr.contracts.stages import StageResult
-from apr.jobs.store import ClaimGrant, JobStore, StaleClaimError
+from apr.jobs.store import (
+    ClaimGrant,
+    JobStore,
+    LeaseExpiredError,
+    StaleClaimError,
+)
 from apr.orchestration import PipelineOrchestrator
 from apr.orchestration.definition import (
     PipelineDefinition,
@@ -611,3 +616,35 @@ def test_stale_claim_error_from_the_store_is_reraised_without_failing_the_job():
     assert raised.value is stale_error
     job_store.mark_stage_completed.assert_called_once()
     job_store.fail.assert_not_called()
+
+
+def test_lease_expired_error_before_a_stage_is_reraised_and_stage_does_not_run():
+    job_id = "job-1"
+    events = []
+    lease_error = LeaseExpiredError("lease has expired")
+    stage = RecordingStage("A", events, StageResult())
+    definition = PipelineDefinition(stages=(StageDefinition(stage_id="A"),))
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    job_store.set_current_stage.side_effect = lease_error
+
+    orchestrator = PipelineOrchestrator(
+        stages={"A": stage},
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(LeaseExpiredError) as raised:
+        orchestrator.run(job_id=job_id, worker_id="worker-1")
+
+    assert raised.value is lease_error
+    job_store.set_current_stage.assert_called_once()
+    job_store.fail.assert_not_called()
+    assert events == []
