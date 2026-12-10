@@ -505,3 +505,28 @@ def test_independent_later_stage_does_not_run_after_a_permanent_failure():
 
     assert events == []
     job_store.fail.assert_called_once()
+
+
+def test_failed_stage_is_not_recorded_as_completed():
+    job_id = "job-1"
+    definition = PipelineDefinition(stages=(StageDefinition(stage_id="A"),))
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+    orchestrator = PipelineOrchestrator(
+        stages={"A": RaisingStage(PermanentStageError("boom"))},
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    )
+
+    orchestrator.run(job_id=job_id, worker_id="worker-1")
+
+    job_store.mark_stage_completed.assert_not_called()
+    job_store.fail.assert_called_once()
