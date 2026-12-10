@@ -108,3 +108,77 @@ def test_orchestrator_runs_stages_in_order_and_passes_previous_outputs():
         worker_id=worker_id,
         lease_seconds=lease_seconds,
     )
+
+
+def _ref(job_id, stage_id, name):
+    return ArtefactRef(
+        job_id=job_id,
+        stage_id=stage_id,
+        name=name,
+        iteration=0,
+        uri=f"artifacts/{job_id}/{stage_id}/{name}.json",
+        media_type="application/json",
+    )
+
+
+def _run_pipeline(definition, outputs_by_stage):
+    """Run a pipeline whose stages each emit one artefact; return the stages."""
+    job_id = "job-1"
+    events = []
+    stages = {
+        stage_id: RecordingStage(
+            stage_id=stage_id,
+            events=events,
+            result=StageResult(outputs=(_ref(job_id, stage_id, name),)),
+        )
+        for stage_id, name in outputs_by_stage.items()
+    }
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=1,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+    PipelineOrchestrator(
+        stages=stages,
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    ).run(job_id=job_id, worker_id="worker-1")
+
+    return stages
+
+
+def test_stage_receives_only_outputs_of_its_declared_dependencies():
+    # A runs first but C does not declare it, so C must not see it.
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B"),
+            StageDefinition(stage_id="C", dependencies=("B",)),
+        ),
+    )
+
+    stages = _run_pipeline(definition, {"A": "a_out", "B": "b_out", "C": "c_out"})
+
+    assert stages["C"].received_context.inputs == {
+        "B.b_out": _ref("job-1", "B", "b_out"),
+    }
+
+
+def test_stage_without_dependencies_receives_empty_inputs():
+    # B runs after A, but declares no dependencies.
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B"),
+        ),
+    )
+
+    stages = _run_pipeline(definition, {"A": "a_out", "B": "b_out"})
+
+    assert stages["A"].received_context.inputs == {}
+    assert stages["B"].received_context.inputs == {}
