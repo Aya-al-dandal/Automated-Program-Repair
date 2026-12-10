@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from apr.contracts.artefacts import ArtefactRef
-from apr.contracts.errors import PermanentStageError
+from apr.contracts.errors import PermanentStageError, TransientStageError
 from apr.contracts.stages import StageResult
 from apr.jobs.store import ClaimGrant, JobStore
 from apr.orchestration import PipelineOrchestrator
@@ -394,3 +394,41 @@ def test_unexpected_exception_fails_the_job_as_permanent_error():
             "stage_id": "S9",
         },
     )
+
+
+def test_transient_stage_error_is_reraised_without_failing_the_job():
+    # Temporary behaviour: until the retry design exists, a transient error
+    # leaves the job RUNNING and propagates to the caller unchanged.
+    job_id = "job-1"
+    events = []
+    transient_error = TransientStageError("service unavailable")
+    next_stage = RecordingStage("B", events, StageResult())
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B", dependencies=("A",)),
+        ),
+    )
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+    orchestrator = PipelineOrchestrator(
+        stages={"A": RaisingStage(transient_error), "B": next_stage},
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(TransientStageError) as raised:
+        orchestrator.run(job_id=job_id, worker_id="worker-1")
+
+    assert raised.value is transient_error
+    job_store.fail.assert_not_called()
+    job_store.mark_stage_completed.assert_not_called()
+    assert events == []
