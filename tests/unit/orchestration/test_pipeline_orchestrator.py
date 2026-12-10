@@ -129,9 +129,14 @@ def _run_pipeline(definition, outputs_by_stage):
         stage_id: RecordingStage(
             stage_id=stage_id,
             events=events,
-            result=StageResult(outputs=(_ref(job_id, stage_id, name),)),
+            result=StageResult(
+                outputs=tuple(
+                    _ref(job_id, stage_id, name)
+                    for name in ((names,) if isinstance(names, str) else names)
+                )
+            ),
         )
-        for stage_id, name in outputs_by_stage.items()
+        for stage_id, names in outputs_by_stage.items()
     }
 
     job_store = Mock(spec=JobStore)
@@ -182,3 +187,63 @@ def test_stage_without_dependencies_receives_empty_inputs():
 
     assert stages["A"].received_context.inputs == {}
     assert stages["B"].received_context.inputs == {}
+
+
+def test_stage_does_not_receive_outputs_of_indirect_ancestors():
+    # A -> B -> C: C declares only B, so A's output must not reach C.
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B", dependencies=("A",)),
+            StageDefinition(stage_id="C", dependencies=("B",)),
+        ),
+    )
+
+    stages = _run_pipeline(definition, {"A": "a_out", "B": "b_out", "C": "c_out"})
+
+    assert stages["B"].received_context.inputs == {
+        "A.a_out": _ref("job-1", "A", "a_out"),
+    }
+    assert stages["C"].received_context.inputs == {
+        "B.b_out": _ref("job-1", "B", "b_out"),
+    }
+
+
+def test_stage_receives_all_artefacts_of_a_dependency():
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B", dependencies=("A",)),
+        ),
+    )
+
+    stages = _run_pipeline(definition, {"A": ("ast", "metadata"), "B": "b_out"})
+
+    assert stages["B"].received_context.inputs == {
+        "A.ast": _ref("job-1", "A", "ast"),
+        "A.metadata": _ref("job-1", "A", "metadata"),
+    }
+
+
+def test_stage_receives_outputs_of_enabled_optional_dependency():
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="S2"),
+            StageDefinition(stage_id="S7", dependencies=("S2",), optional=True),
+            StageDefinition(
+                stage_id="S8",
+                dependencies=("S2",),
+                optional_dependencies=("S7",),
+            ),
+        ),
+        enabled_optional_stages=("S7",),
+    )
+
+    stages = _run_pipeline(
+        definition, {"S2": "s2_out", "S7": "s7_out", "S8": "s8_out"}
+    )
+
+    assert stages["S8"].received_context.inputs == {
+        "S2.s2_out": _ref("job-1", "S2", "s2_out"),
+        "S7.s7_out": _ref("job-1", "S7", "s7_out"),
+    }
