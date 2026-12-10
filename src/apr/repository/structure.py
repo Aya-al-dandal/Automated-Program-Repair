@@ -55,22 +55,15 @@ class RepositoryStructure:
     parse_failures: tuple[ParseFailure, ...]
 
 
-def _call_name(node: ast.expr) -> str:
+def _expression_name(node: ast.expr) -> str:
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
-        parts: list[str] = []
-        current: ast.expr = node
-        while isinstance(current, ast.Attribute):
-            parts.append(current.attr)
-            current = current.value
-        if isinstance(current, ast.Name):
-            parts.append(current.id)
-        else:
-            parts.append(type(current).__name__)
-        return ".".join(reversed(parts))
+        return f"{_expression_name(node.value)}.{node.attr}"
     if isinstance(node, ast.Call):
-        return _call_name(node.func)
+        return _expression_name(node.func)
+    if isinstance(node, ast.Subscript):
+        return _expression_name(node.value)
     return type(node).__name__
 
 
@@ -125,7 +118,7 @@ class _ModuleVisitor(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         self.calls.append(CallReference(
-            self.path, node.lineno, self.owner, _call_name(node.func)
+            self.path, node.lineno, self.owner, _expression_name(node.func)
         ))
         self.generic_visit(node)
 
