@@ -530,3 +530,55 @@ def test_failed_stage_is_not_recorded_as_completed():
 
     job_store.mark_stage_completed.assert_not_called()
     job_store.fail.assert_called_once()
+
+
+class ReturningStage:
+    """Stage that returns the given value as its result."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def run(self, context):
+        return self.value
+
+
+def test_result_that_is_not_a_stage_result_fails_the_job():
+    job_id = "job-1"
+    events = []
+    next_stage = RecordingStage("S10", events, StageResult())
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="S9"),
+            StageDefinition(stage_id="S10"),
+        ),
+    )
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+    orchestrator = PipelineOrchestrator(
+        stages={"S9": ReturningStage(None), "S10": next_stage},
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    )
+
+    orchestrator.run(job_id=job_id, worker_id="worker-1")
+
+    job_store.fail.assert_called_once_with(
+        job_id,
+        fencing_token=7,
+        error={
+            "type": "TypeError",
+            "kind": "permanent",
+            "message": "Stage 'S9' must return a StageResult",
+            "stage_id": "S9",
+        },
+    )
+    job_store.mark_stage_completed.assert_not_called()
+    assert events == []
