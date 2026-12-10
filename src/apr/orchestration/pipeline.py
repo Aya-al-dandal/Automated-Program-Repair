@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 
+from apr.contracts.errors import PermanentStageError
 from apr.contracts.stages import Stage, StageContext, StageResult
 from apr.jobs.store import JobStore
 from apr.orchestration.definition import PipelineDefinition
@@ -95,7 +96,15 @@ class PipelineOrchestrator:
                 inputs=stage_inputs,
             )
 
-            result = self._stages[stage_id].run(context)
+            try:
+                result = self._stages[stage_id].run(context)
+            except PermanentStageError as error:
+                self._job_store.fail(
+                    job_id,
+                    fencing_token=fencing_token,
+                    error={**error.to_dict(), "stage_id": stage_id},
+                )
+                return
 
             if not isinstance(result, StageResult):
                 raise TypeError(
