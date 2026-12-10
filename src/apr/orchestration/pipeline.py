@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 
-from apr.contracts.errors import PermanentStageError
+from apr.contracts.errors import PermanentStageError, TransientStageError
 from apr.contracts.stages import Stage, StageContext, StageResult
 from apr.jobs.store import JobStore
 from apr.orchestration.definition import PipelineDefinition
@@ -103,6 +103,20 @@ class PipelineOrchestrator:
                     job_id,
                     fencing_token=fencing_token,
                     error={**error.to_dict(), "stage_id": stage_id},
+                )
+                return
+            except TransientStageError:
+                raise
+            except Exception as error:
+                self._job_store.fail(
+                    job_id,
+                    fencing_token=fencing_token,
+                    error={
+                        "type": type(error).__name__,
+                        "kind": "permanent",
+                        "message": str(error),
+                        "stage_id": stage_id,
+                    },
                 )
                 return
 
