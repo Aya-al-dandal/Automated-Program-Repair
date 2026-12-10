@@ -469,3 +469,39 @@ def test_later_stages_do_not_run_after_a_stage_fails_permanently():
     assert next_stage.received_context is None
     job_store.fail.assert_called_once()
     assert job_store.fail.call_args.kwargs["error"]["stage_id"] == "A"
+
+
+def test_independent_later_stage_does_not_run_after_a_permanent_failure():
+    # B does not depend on A, so nothing but the failure handling can stop it.
+    job_id = "job-1"
+    events = []
+    next_stage = RecordingStage("B", events, StageResult())
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B"),
+        ),
+    )
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+    orchestrator = PipelineOrchestrator(
+        stages={
+            "A": RaisingStage(PermanentStageError("boom")),
+            "B": next_stage,
+        },
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    )
+
+    orchestrator.run(job_id=job_id, worker_id="worker-1")
+
+    assert events == []
+    job_store.fail.assert_called_once()
