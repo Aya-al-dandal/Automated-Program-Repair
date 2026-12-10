@@ -1,6 +1,7 @@
-
 from datetime import datetime, timezone
 from unittest.mock import Mock
+
+import pytest
 
 from apr.contracts.artefacts import ArtefactRef
 from apr.contracts.stages import StageResult
@@ -247,3 +248,72 @@ def test_stage_receives_outputs_of_enabled_optional_dependency():
         "S2.s2_out": _ref("job-1", "S2", "s2_out"),
         "S7.s7_out": _ref("job-1", "S7", "s7_out"),
     }
+
+
+def test_disabled_optional_stage_is_not_run_and_its_output_is_not_visible():
+    # S7 is optional and NOT enabled, so it is not registered in `stages`
+    # (registering it is rejected, see the mismatch tests below).
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="S2"),
+            StageDefinition(stage_id="S7", dependencies=("S2",), optional=True),
+            StageDefinition(
+                stage_id="S8",
+                dependencies=("S2",),
+                optional_dependencies=("S7",),
+            ),
+        ),
+    )
+
+    stages = _run_pipeline(definition, {"S2": "s2_out", "S8": "s8_out"})
+
+    assert set(stages) == {"S2", "S8"}
+    assert stages["S2"].events == ["S2", "S8"]
+    assert stages["S8"].received_context.inputs == {
+        "S2.s2_out": _ref("job-1", "S2", "s2_out"),
+    }
+
+
+def _orchestrator(definition, stage_ids):
+    events = []
+
+    return PipelineOrchestrator(
+        stages={
+            stage_id: RecordingStage(stage_id, events, StageResult())
+            for stage_id in stage_ids
+        },
+        definition=definition,
+        job_store=Mock(spec=JobStore),
+        lease_seconds=60,
+    )
+
+
+def test_orchestrator_rejects_missing_stage_implementation():
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B", dependencies=("A",)),
+        ),
+    )
+
+    with pytest.raises(ValueError):
+        _orchestrator(definition, ["A"])
+
+
+def test_orchestrator_rejects_disabled_optional_stage_in_stages():
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B", dependencies=("A",), optional=True),
+        ),
+    )
+
+    with pytest.raises(ValueError):
+        _orchestrator(definition, ["A", "B"])
+
+
+def test_orchestrator_rejects_stage_unknown_to_definition():
+    definition = PipelineDefinition(stages=(StageDefinition(stage_id="A"),))
+
+    with pytest.raises(ValueError):
+        _orchestrator(definition, ["A", "Z"])
