@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from apr.contracts.artefacts import ArtefactRef
+from apr.contracts.errors import PermanentStageError
 from apr.contracts.stages import StageResult
 from apr.jobs.store import ClaimGrant, JobStore
 from apr.orchestration import PipelineOrchestrator
@@ -317,3 +318,46 @@ def test_orchestrator_rejects_stage_unknown_to_definition():
 
     with pytest.raises(ValueError):
         _orchestrator(definition, ["A", "Z"])
+
+
+class RaisingStage:
+    """Stage that fails with the given exception."""
+
+    def __init__(self, error):
+        self.error = error
+
+    def run(self, context):
+        raise self.error
+
+
+def test_permanent_stage_error_fails_the_job_with_error_details():
+    job_id = "job-1"
+    definition = PipelineDefinition(stages=(StageDefinition(stage_id="S9"),))
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+
+    orchestrator = PipelineOrchestrator(
+        stages={"S9": RaisingStage(PermanentStageError("repository is missing"))},
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    )
+
+    orchestrator.run(job_id=job_id, worker_id="worker-1")
+
+    job_store.fail.assert_called_once_with(
+        job_id,
+        fencing_token=7,
+        error={
+            "type": "PermanentStageError",
+            "kind": "permanent",
+            "message": "repository is missing",
+            "stage_id": "S9",
+        },
+    )
