@@ -2,61 +2,46 @@
 
 ## Ownership and scope
 
-This branch contains implementation work for the responsibilities assigned to Rawaa:
-repository input and preparation, repository structure analysis, static-analysis evidence,
-test discovery and execution, coverage evidence, evidence-graph construction, and patch
-application. These internal responsibility labels are not replacements for the project's
-official pipeline stage identifiers.
+This branch implements Rawaa's assigned repository/evidence responsibilities. Internal team labels are not replacements for the official project pipeline identifiers.
 
-The implementation must remain compatible with the shared contracts in
-\`src/apr/contracts/\`. In particular, stages use \`StageContext\`, \`StageResult\`,
-\`ArtefactRef\`, and the injected \`ArtefactStore\`; they raise the agreed stage exceptions for
-technical failures. A component must not invoke another pipeline stage or control pipeline
-loops.
+Shared stage contracts live in \`src/apr/contracts/\`. Stages use the implemented context/result/artefact/store contracts; components do not call other stages or control loops. Repository source is inspected statically and is never imported or executed by these utilities.
 
 ## Responsibility-to-project mapping
 
-| Rawaa responsibility | Scope in this branch | Relationship to official pipeline |
+| Rawaa responsibility | Scope | Official pipeline relationship |
 |---|---|---|
-| S1 — Repository Input and Preparation | Validate and inspect a local Git checkout without executing its code | Supports official S0 intake and later evidence collection |
-| S2 — Repository Structure Analysis | Parse Python modules with AST; collect symbols, imports, and calls | Supports official S2 localization/retrieval |
-| S3 — Static Analysis and Initial Evidence | Planned next: structured Ruff/Pyright/traceback evidence | Supports official S1 evidence collection |
-| S4 — Test Discovery and Execution | Planned next: isolated test discovery/execution boundary | Supports official S1 evidence and official S4 reproduction-test workflow |
-| S5 — Coverage and Execution Evidence | Planned next: coverage and baseline evidence | Supports official S1 evidence and official S6 verification |
-| S8 — Evidence Graph Construction | Planned: repository/evidence graph with provenance | Supports official S2 localization and retrieval |
-| S16 — Patch Application | Planned: constrained patch application behind agreed boundaries | Supports official S5 patch generation and official S6 verification |
+| S1 — Repository Input and Preparation | Read-only local Git checkout inspection, HEAD, dirty state, file inventory and hashes | Supports S0 intake and evidence collection |
+| S2 — Repository Structure Analysis | Python AST modules, symbols, imports and calls | Supports S2 localization/retrieval |
+| S3 — Static Analysis and Initial Evidence | Normalize Ruff/Pyright JSON and traceback frames with provenance | Supports S1 evidence collection |
+| S4 — Test Discovery and Execution | Next implementation increment | Existing-test evidence and official S4 workflow |
+| S5 — Coverage and Execution Evidence | Next implementation increment | S1 evidence and S6 verification |
+| S8 — Evidence Graph Construction | Next implementation increment | S2 localization/retrieval |
+| S16 — Patch Application | Next implementation increment; coordinate interface before integration | S5 patch generation and S6 verification |
 
-The project pipeline remains the fixed official sequence S0–S7 with bounded feedback loops.
-The internal Rawaa labels above describe team ownership only.
+The official project pipeline remains S0–S7, with bounded feedback loops. Team labels above describe ownership only.
 
-## Implemented in this branch
+## Implemented utilities
 
-### Repository intake
+### S1 repository intake
 
-\`apr.repository.intake.inspect_repository\` performs read-only inspection of a local Git
-checkout. It records HEAD, dirty state, tracked and non-ignored untracked files, file sizes,
-and SHA-256 hashes. It rejects unsafe paths, symlinks, excessive file counts, and oversized
-files. It does not execute repository code.
+\`apr.repository.intake.inspect_repository\` inspects a local checkout without executing repository code. It records HEAD, dirty state, tracked and non-ignored untracked files, sizes, and SHA-256 hashes. Unsafe paths, symlinks, excessive file counts, and oversized files are rejected.
 
-### Repository structure analysis
+### S2 repository structure
 
-\`apr.repository.structure.analyze_repository_structure\` parses only Python files listed by
-the intake inspection. It collects module paths, classes, functions, imports, and call
-references. Syntax/encoding failures are returned as structured parse-failure records, so
-one malformed Python file does not prevent analysis of other files. The analyzer uses
-\`ast.parse\`; it does not import or execute inspected code.
+\`apr.repository.structure.analyze_repository_structure\` parses Python files from an intake snapshot using \`ast.parse\`. It collects modules, classes, functions, imports, and call references. Syntax/decoding failures are returned as data; inspected code is not imported or executed.
 
-## Testing
+### S3 initial evidence
 
-Run the repository unit tests from the project root:
+\`apr.repository.evidence\` normalizes existing Ruff JSON and Pyright \`--outputjson\` results into immutable diagnostic records. It also extracts traceback frames located inside the inspected checkout. Each diagnostic records its tool/source, rule, severity, file, line, and column. The parser does not launch tools; callers supply captured output, keeping execution policy and sandboxing outside this pure normalization layer.
+
+## Local validation
 
 \`\`\`powershell
 python -m pip install -e ".[dev]"
 python -m pytest tests/unit/repository -q
 \`\`\`
 
-Tests are designed to use fake Git commands and temporary files. They do not require Docker,
-network access, RabbitMQ, or Celery.
+Unit tests use fake Git responses and temporary files. They do not require Docker, network access, RabbitMQ, or Celery. Tests have not been claimed as passing until run in the developer's environment.
 
 ---
 
