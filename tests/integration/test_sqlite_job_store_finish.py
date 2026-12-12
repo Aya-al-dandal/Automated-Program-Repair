@@ -140,3 +140,29 @@ def test_complete_allows_expired_lease_without_new_claim(store, clock):
 
     assert status.state is JobState.COMPLETED
     assert status.verdict is Verdict.PLAUSIBLE
+
+def test_fail_allows_expired_lease_without_new_claim(store, clock):
+    store.create("expired-failure-job")
+
+    grant = store.claim(
+        "expired-failure-job",
+        worker_id="worker-1",
+        lease_seconds=30,
+    )
+
+    assert grant is not None
+
+    # The lease expires, but no other worker claims the job.
+    clock.advance(30)
+
+    status = store.fail(
+        "expired-failure-job",
+        fencing_token=grant.fencing_token,
+        error={"type": "PermanentStageError", "kind": "permanent"},
+    )
+
+    assert status.state is JobState.FAILED
+    assert dict(status.error) == {
+        "type": "PermanentStageError",
+        "kind": "permanent",
+    }
