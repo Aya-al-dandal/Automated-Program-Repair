@@ -648,3 +648,32 @@ def test_lease_expired_error_before_a_stage_is_reraised_and_stage_does_not_run()
     job_store.set_current_stage.assert_called_once()
     job_store.fail.assert_not_called()
     assert events == []
+
+
+def test_stale_claim_error_from_fail_is_reraised_unchanged():
+    job_id = "job-1"
+    stale_error = StaleClaimError("fencing token is not current")
+    definition = PipelineDefinition(stages=(StageDefinition(stage_id="A"),))
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    job_store.fail.side_effect = stale_error
+
+    orchestrator = PipelineOrchestrator(
+        stages={"A": RaisingStage(PermanentStageError("boom"))},
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleClaimError) as raised:
+        orchestrator.run(job_id=job_id, worker_id="worker-1")
+
+    assert raised.value is stale_error
+    job_store.fail.assert_called_once()
+    job_store.mark_stage_completed.assert_not_called()
