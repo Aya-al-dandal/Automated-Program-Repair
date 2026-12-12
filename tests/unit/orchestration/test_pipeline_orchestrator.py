@@ -619,6 +619,10 @@ def test_stale_claim_error_from_the_store_is_reraised_without_failing_the_job():
 
 
 def test_lease_expired_error_before_a_stage_is_reraised_and_stage_does_not_run():
+    # The error here is injected into a Mock store to check that the
+    # Orchestrator passes store errors through untouched. It does not claim
+    # that the real set_current_stage() raises LeaseExpiredError: under the
+    # adopted lease policy only renew_lease() does (see apr.jobs.store).
     job_id = "job-1"
     events = []
     lease_error = LeaseExpiredError("lease has expired")
@@ -696,8 +700,8 @@ def _fails_on_call(number, error):
     [
         # A runs, then recording its completion fails: B and C must not run.
         ("mark_stage_completed", 1, StaleClaimError("token is not current")),
-        # A runs and completes, then the lease is lost before B: B and C
-        # must not run.
+        # A runs and completes, then the store raises before B: B and C
+        # must not run. (Injected error; see the note on the test above.)
         ("set_current_stage", 2, LeaseExpiredError("lease has expired")),
     ],
 )
