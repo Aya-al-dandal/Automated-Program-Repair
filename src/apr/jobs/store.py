@@ -10,9 +10,20 @@ ClaimGrant that carries a fencing token. The token grows by one on every
 successful claim of the same job. Every write must present the token, and
 a write with any token other than the current one is rejected.
 
-The lease only decides when another worker may take the job over. When a
-lease runs out, the old token stays valid until another worker claims the
-job and gets a new one. A lease that has run out cannot be renewed.
+Ownership is decided by the fencing token, not by the lease. The lease
+only decides when another worker may take the job over:
+
+* While no other worker has claimed the job, the current token stays
+  valid, even after the lease has run out. The holder may still call
+  set_current_stage(), mark_stage_completed(), complete() and fail().
+* Once another worker claims the job and gets a new token, every write
+  with the old token is rejected with StaleClaimError.
+* A lease that has run out cannot be renewed, even if no other worker has
+  taken the job over. A holder past its lease may finish its work but
+  cannot extend the lease, and can be replaced at any moment.
+
+How a worker keeps its lease alive during a long stage (a heartbeat) is
+not decided yet; it belongs to the design of the Worker.
 
 Order of checks for a write
 ---------------------------
@@ -245,7 +256,9 @@ class JobStore(Protocol):
         """Extend the lease of the current holder.
 
         Raises LeaseExpiredError if the lease has already run out, even
-        when no other worker has taken the job over.
+        when no other worker has taken the job over. This is deliberate:
+        a holder past its lease can still write with its token (see the
+        module docstring) but cannot extend the lease.
         """
         ...
 
@@ -271,6 +284,9 @@ class JobStore(Protocol):
         stage_id must be the current stage, otherwise
         InvalidTransitionError. The order of stages is not checked here;
         that belongs to the Orchestrator.
+
+        Afterwards current_stage is None and last_completed_stage is
+        stage_id. complete() requires that no stage is current.
         """
         ...
 
