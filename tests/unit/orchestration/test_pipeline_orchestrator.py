@@ -677,3 +677,67 @@ def test_stale_claim_error_from_fail_is_reraised_unchanged():
     assert raised.value is stale_error
     job_store.fail.assert_called_once()
     job_store.mark_stage_completed.assert_not_called()
+
+
+def _fails_on_call(number, error):
+    """Return a store-method stub that raises `error` on its n-th call only."""
+    calls = []
+
+    def stub(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == number:
+            raise error
+
+    return stub
+
+
+@pytest.mark.parametrize(
+    ("store_method", "failing_call", "error"),
+    [
+        # A runs, then recording its completion fails: B and C must not run.
+        ("mark_stage_completed", 1, StaleClaimError("token is not current")),
+        # A runs and completes, then the lease is lost before B: B and C
+        # must not run.
+        ("set_current_stage", 2, LeaseExpiredError("lease has expired")),
+    ],
+)
+def test_no_later_stage_runs_after_a_store_ownership_error(
+    store_method, failing_call, error
+):
+    job_id = "job-1"
+    events = []
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B"),
+            StageDefinition(stage_id="C"),
+        ),
+    )
+
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id=job_id,
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    getattr(job_store, store_method).side_effect = _fails_on_call(
+        failing_call, error
+    )
+
+    orchestrator = PipelineOrchestrator(
+        stages={
+            stage_id: RecordingStage(stage_id, events, StageResult())
+            for stage_id in ("A", "B", "C")
+        },
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(type(error)) as raised:
+        orchestrator.run(job_id=job_id, worker_id="worker-1")
+
+    assert raised.value is error
+    assert events == ["A"]
+    job_store.fail.assert_not_called()
