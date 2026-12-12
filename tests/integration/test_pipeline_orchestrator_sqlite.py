@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import pytest
+
 from apr.contracts.errors import PermanentStageError
 from apr.contracts.jobs import JobState
 from apr.contracts.stages import StageResult
+from apr.jobs.store import StaleClaimError
 from apr.orchestration import PipelineOrchestrator
 from apr.orchestration.definition import PipelineDefinition, StageDefinition
 
@@ -96,3 +99,64 @@ def test_permanent_failure_marks_the_job_failed_in_the_store(store):
     assert status.current_stage == "S10"
     assert status.last_completed_stage == "S9"
     assert status.verdict is None
+
+
+class StageThatLosesTheJob:
+    """Stage whose lease runs out while it works and another worker takes over."""
+
+    def __init__(self, store, clock, events):
+        self.store = store
+        self.clock = clock
+        self.events = events
+        self.second_grant = None
+
+    def run(self, context):
+        self.events.append("A")
+        self.clock.advance(61)
+        self.second_grant = self.store.claim(
+            context.job_id, worker_id="worker-2", lease_seconds=60
+        )
+        return StageResult()
+
+
+def test_worker_that_lost_the_job_is_rejected_and_does_not_corrupt_it(
+    store, clock
+):
+    events = []
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="A"),
+            StageDefinition(stage_id="B", dependencies=("A",)),
+        ),
+    )
+    store.create("job-1")
+    stage_a = StageThatLosesTheJob(store, clock, events)
+
+    orchestrator = PipelineOrchestrator(
+        stages={"A": stage_a, "B": RecordingStage("B", events)},
+        definition=definition,
+        job_store=store,
+        lease_seconds=60,
+    )
+
+    with pytest.raises(StaleClaimError):
+        orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    # The second worker holds the job with a newer token.
+    assert stage_a.second_grant is not None
+    assert stage_a.second_grant.worker_id == "worker-2"
+    assert stage_a.second_grant.fencing_token == 2
+
+    # B never ran, and the old worker changed nothing.
+    status = store.get("job-1")
+    assert events == ["A"]
+    assert status.state is JobState.RUNNING
+    assert status.current_stage == "A"
+    assert status.last_completed_stage is None
+    assert status.error is None
+
+    # The new worker can carry on with its own token.
+    resumed = store.set_current_stage(
+        "job-1", fencing_token=stage_a.second_grant.fencing_token, stage_id="A"
+    )
+    assert resumed.state is JobState.RUNNING
