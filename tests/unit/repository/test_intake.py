@@ -10,12 +10,12 @@ from apr.repository.intake import inspect_repository
 HEAD = "a" * 40
 
 class FakeGit:
-    def __init__(self, *, paths: str = "pkg.py\0README.md\0", dirty: str = ""):
-        self.paths, self.dirty = paths, dirty
+    def __init__(self, *, paths: str = "pkg.py\0README.md\0", dirty: str = "", toplevel: str | None = None):
+        self.paths, self.dirty, self.toplevel = paths, dirty, toplevel
     def __call__(self, arguments: Sequence[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         command = tuple(arguments)
         if command == ("rev-parse", "--show-toplevel"):
-            output = str(cwd)
+            output = self.toplevel or str(cwd)
         elif command == ("rev-parse", "--verify", "HEAD"):
             output = HEAD
         elif command == ("status", "--porcelain=v1", "--untracked-files=all"):
@@ -52,7 +52,7 @@ def test_rejects_non_repository_root(tmp_path: Path) -> None:
     nested = tmp_path / "nested"
     nested.mkdir()
     with pytest.raises(PermanentStageError, match="repository root"):
-        inspect_repository(nested, git_runner=FakeGit())
+        inspect_repository(nested, git_runner=FakeGit(toplevel=str(tmp_path)))
 
 def test_rejects_file_count_limit(tmp_path: Path) -> None:
     root = make_repo(tmp_path)
