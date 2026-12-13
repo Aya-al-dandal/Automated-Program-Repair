@@ -2,12 +2,39 @@
 from __future__ import annotations
 
 import ast
-import tokenize
-from dataclasses import dataclass
+import hashlib
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path
+from typing import Any, TypeVar
 
-from apr.contracts.errors import PermanentStageError
+from apr.contracts.errors import PermanentStageError, TransientStageError
 from apr.repository.intake import RepositoryInspection
+
+_Record = TypeVar("_Record")
+
+
+def _record_from_dict(cls: type[_Record], data: object) -> _Record:
+    """Rebuild one flat record (str, int and optional str fields only)."""
+    if not isinstance(data, dict):
+        raise TypeError(f"{cls.__name__} data must be a dictionary")
+    values: dict[str, Any] = {}
+    for item in fields(cls):
+        optional = item.type == "str | None"
+        if item.name not in data:
+            if not optional:
+                raise KeyError(item.name)
+            values[item.name] = None
+            continue
+        value = data[item.name]
+        if optional and value is None:
+            pass
+        elif item.type == "int":
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise ValueError(f"{item.name} must be an integer")
+        elif not isinstance(value, str):
+            raise ValueError(f"{item.name} must be a string")
+        values[item.name] = value
+    return cls(**values)
 
 
 @dataclass(frozen=True)
@@ -54,6 +81,49 @@ class RepositoryStructure:
     calls: tuple[CallReference, ...]
     parse_failures: tuple[ParseFailure, ...]
 
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-friendly dictionary."""
+        return {
+            "root": self.root,
+            "head_commit": self.head_commit,
+            "modules": list(self.modules),
+            "symbols": [asdict(item) for item in self.symbols],
+            "imports": [asdict(item) for item in self.imports],
+            "calls": [asdict(item) for item in self.calls],
+            "parse_failures": [asdict(item) for item in self.parse_failures],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RepositoryStructure:
+        """Rebuild a RepositoryStructure from a dictionary."""
+        if not isinstance(data, dict):
+            raise TypeError("structure data must be a dictionary")
+        root, head, modules = data["root"], data["head_commit"], data["modules"]
+        if not isinstance(root, str) or not root:
+            raise ValueError("root must be a non-empty string")
+        if not isinstance(head, str) or not head:
+            raise ValueError("head_commit must be a non-empty string")
+        if not isinstance(modules, list) or not all(
+            isinstance(item, str) for item in modules
+        ):
+            raise ValueError("modules must be a list of strings")
+
+        def records(name: str, record_type: type[_Record]) -> tuple[_Record, ...]:
+            items = data[name]
+            if not isinstance(items, list):
+                raise ValueError(f"{name} must be a list")
+            return tuple(_record_from_dict(record_type, item) for item in items)
+
+        return cls(
+            root=root,
+            head_commit=head,
+            modules=tuple(modules),
+            symbols=records("symbols", SymbolDefinition),
+            imports=records("imports", ImportReference),
+            calls=records("calls", CallReference),
+            parse_failures=records("parse_failures", ParseFailure),
+        )
+
 
 def _expression_name(node: ast.expr) -> str:
     if isinstance(node, ast.Name):
@@ -80,27 +150,33 @@ class _ModuleVisitor(ast.NodeVisitor):
         return ".".join(self._scope) if self._scope else "<module>"
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._visit_function(node, "function")
+        self._visit_definition(node, "function")
 
     def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._visit_function(node, "async_function")
+        self._visit_definition(node, "async_function")
 
-    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef, kind: str) -> None:
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._visit_definition(node, "class")
+
+    def _visit_definition(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+        kind: str,
+    ) -> None:
         qualified = ".".join([*self._scope, node.name])
         self.symbols.append(SymbolDefinition(
             self.path, qualified, kind, node.lineno, getattr(node, "end_lineno", node.lineno)
         ))
+        # Decorators run in the enclosing scope, so their calls belong to it.
+        for decorator in node.decorator_list:
+            self.visit(decorator)
         self._scope.append(node.name)
-        self.generic_visit(node)
-        self._scope.pop()
-
-    def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        qualified = ".".join([*self._scope, node.name])
-        self.symbols.append(SymbolDefinition(
-            self.path, qualified, "class", node.lineno, getattr(node, "end_lineno", node.lineno)
-        ))
-        self._scope.append(node.name)
-        self.generic_visit(node)
+        for name, value in ast.iter_fields(node):
+            if name == "decorator_list":
+                continue
+            for child in value if isinstance(value, list) else [value]:
+                if isinstance(child, ast.AST):
+                    self.visit(child)
         self._scope.pop()
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -129,7 +205,9 @@ def analyze_repository_structure(
     """Parse only Python files listed in an inspection; never import or execute them.
 
     Syntax and decoding failures are returned as data so one malformed module does
-    not prevent analysis of the remaining repository.
+    not prevent analysis of the remaining repository. A file whose content no
+    longer matches the hash recorded by the inspection is a permanent error,
+    because the result would describe a different checkout.
     """
     if not isinstance(inspection, RepositoryInspection):
         raise TypeError("inspection must be a RepositoryInspection")
@@ -152,20 +230,26 @@ def analyze_repository_structure(
         if not resolved.is_relative_to(root) or not resolved.is_file():
             raise PermanentStageError(f"Inspected path is not a repository file: {item.path}")
         try:
-            with tokenize.open(resolved) as source_file:
-                source = source_file.read()
-            tree = ast.parse(source, filename=item.path)
-        except SyntaxError as exc:
-            failures.append(ParseFailure(
-                item.path, exc.lineno or 0, exc.offset or 0, exc.msg
-            ))
-            continue
-        except (UnicodeError, OSError) as exc:
-            failures.append(ParseFailure(item.path, 0, 0, str(exc)))
-            continue
+            content = resolved.read_bytes()
+        except OSError as exc:
+            raise TransientStageError(f"Inspected file could not be read: {item.path}") from exc
+        if hashlib.sha256(content).hexdigest() != item.sha256:
+            raise PermanentStageError(f"Inspected file changed since the inspection: {item.path}")
 
         visitor = _ModuleVisitor(item.path)
-        visitor.visit(tree)
+        try:
+            # ast.parse on bytes honours the encoding declaration of the file.
+            visitor.visit(ast.parse(content, filename=item.path))
+        except SyntaxError as exc:
+            failures.append(ParseFailure(
+                item.path, exc.lineno or 0, exc.offset or 0, exc.msg or "invalid syntax"
+            ))
+            continue
+        except (ValueError, RecursionError) as exc:
+            # Null bytes (older Python versions) or code nested too deeply.
+            failures.append(ParseFailure(item.path, 0, 0, str(exc) or type(exc).__name__))
+            continue
+
         modules.append(item.path)
         symbols.extend(visitor.symbols)
         imports.extend(visitor.imports)
