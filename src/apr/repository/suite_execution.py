@@ -13,6 +13,7 @@ repositories need a runner that executes inside the Docker sandbox.
 from __future__ import annotations
 
 import ast
+import json
 import math
 import os
 import signal
@@ -36,6 +37,79 @@ STATUSES = ("passed", "failed", "no_tests", "error", "timeout")
 MAX_REPORT_BYTES = 50_000_000
 MAX_MESSAGE_CHARS = 2_000
 REPORT_PLACEHOLDER = "--junitxml=<report>"
+MAX_DETAILS_CHARS = 8_000
+MAX_TRACE_BYTES = 50_000_000
+TRACE_PLUGIN = "apr_s4_trace"
+
+# A pytest plugin that runs inside the child process. It records, for every
+# test, which lines of the copied checkout were executed. It uses only the
+# standard library, so the inspected repository needs no coverage package.
+_TRACE_PLUGIN_SOURCE = '''"""Records the lines of the checkout that every test executes (APR S4)."""
+import json
+import os
+import sys
+import threading
+
+import pytest
+
+_ROOT = os.path.realpath(os.environ["APR_S4_ROOT"])
+_OUT = os.environ["APR_S4_TRACE"]
+_names = {}
+_tests = {}
+_current = None
+
+
+def _relative(filename):
+    try:
+        return _names[filename]
+    except KeyError:
+        pass
+    real = os.path.realpath(filename)
+    name = None
+    if real.startswith(_ROOT + os.sep):
+        name = os.path.relpath(real, _ROOT).replace(os.sep, "/")
+    _names[filename] = name
+    return name
+
+
+def _trace(frame, event, arg):
+    current = _current
+    if current is None:
+        return None
+    name = _relative(frame.f_code.co_filename)
+    if name is None:
+        return None
+    lines = current.setdefault(name, set())
+
+    def local(frame, event, arg):
+        if event == "line":
+            lines.add(frame.f_lineno)
+        return local
+
+    return local
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    global _current
+    _current = {}
+    sys.settrace(_trace)
+    threading.settrace(_trace)
+    try:
+        yield
+    finally:
+        sys.settrace(None)
+        threading.settrace(None)
+        _tests[item.nodeid] = {
+            name: sorted(lines) for name, lines in _current.items() if lines
+        }
+        _current = None
+
+
+def pytest_sessionfinish(session, exitstatus):
+    with open(_OUT, "w", encoding="utf-8") as stream:
+        json.dump(_tests, stream)
+'''
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
@@ -64,6 +138,7 @@ class CaseResult:
     outcome: str
     duration_seconds: float = 0.0
     message: str | None = None
+    details: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.classname, str) or not isinstance(self.name, str):
@@ -74,6 +149,67 @@ class CaseResult:
             raise ValueError("duration_seconds must be a non-negative number")
         if self.message is not None and not isinstance(self.message, str):
             raise ValueError("message must be a string or None")
+        if self.details is not None and not isinstance(self.details, str):
+            raise ValueError("details must be a string or None")
+
+
+@dataclass(frozen=True)
+class CoverageRecord:
+    """The lines of the checkout that one test executed.
+
+    test_id is the pytest node id, for example "tests/test_a.py::test_ok".
+    """
+    test_id: str
+    files: tuple[tuple[str, tuple[int, ...]], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-friendly dictionary."""
+        return {
+            "test": self.test_id,
+            "files": {path: list(lines) for path, lines in self.files},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CoverageRecord:
+        """Rebuild a CoverageRecord from a dictionary."""
+        if not isinstance(data, dict):
+            raise TypeError("coverage record must be a dictionary")
+        test_id, files = data["test"], data["files"]
+        if not isinstance(test_id, str) or not test_id:
+            raise ValueError("coverage test must be a non-empty string")
+        if not isinstance(files, dict):
+            raise ValueError("coverage files must be an object")
+        result = []
+        for path in sorted(files):
+            lines = files[path]
+            if not isinstance(lines, list) or not all(
+                isinstance(line, int) and not isinstance(line, bool) and line > 0
+                for line in lines
+            ):
+                raise ValueError("coverage lines must be lists of positive integers")
+            result.append((path, tuple(sorted(set(lines)))))
+        return cls(test_id, tuple(result))
+
+
+def parse_trace_json(content: bytes) -> tuple[CoverageRecord, ...]:
+    """Read the per-test line record written by the trace plugin.
+
+    Raises ValueError when the record is unusable.
+    """
+    if not isinstance(content, bytes):
+        raise TypeError("content must be bytes")
+    if len(content) > MAX_TRACE_BYTES:
+        raise ValueError("coverage record is too large")
+    try:
+        document = json.loads(content.decode("utf-8"))
+    except ValueError as exc:
+        raise ValueError(f"coverage record is not valid JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ValueError("coverage record must be a JSON object")
+    return tuple(
+        CoverageRecord.from_dict({"test": test_id, "files": document[test_id]})
+        for test_id in sorted(document)
+    )
 
 
 @dataclass(frozen=True)
@@ -89,6 +225,7 @@ class RunOutput:
     junit_xml: bytes | None = None
     output_tail: str = ""
     command: tuple[str, ...] = ()
+    trace_json: bytes | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.timed_out, bool):
@@ -103,6 +240,8 @@ class RunOutput:
             raise ValueError("duration_seconds must be a non-negative number")
         if self.junit_xml is not None and not isinstance(self.junit_xml, bytes):
             raise ValueError("junit_xml must be bytes or None")
+        if self.trace_json is not None and not isinstance(self.trace_json, bytes):
+            raise ValueError("trace_json must be bytes or None")
         if not isinstance(self.output_tail, str):
             raise ValueError("output_tail must be a string")
         object.__setattr__(self, "command", tuple(self.command))
@@ -133,6 +272,7 @@ class SuiteExecution:
     tests: tuple[CaseResult, ...]
     output_tail: str = ""
     detail: str = ""
+    coverage: tuple[CoverageRecord, ...] = ()
 
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
@@ -159,6 +299,7 @@ class SuiteExecution:
             "tests": [asdict(item) for item in self.tests],
             "output_tail": self.output_tail,
             "detail": self.detail,
+            "coverage": [item.to_dict() for item in self.coverage],
         }
 
     @classmethod
@@ -208,6 +349,7 @@ class SuiteExecution:
                 outcome=item["outcome"],
                 duration_seconds=item.get("duration_seconds", 0.0),
                 message=item.get("message"),
+                details=item.get("details"),
             )
             for item in items("tests")
         ]
@@ -223,6 +365,9 @@ class SuiteExecution:
             tests=tuple(tests),
             output_tail=data["output_tail"],
             detail=data["detail"],
+            coverage=tuple(
+                CoverageRecord.from_dict(item) for item in data.get("coverage", [])
+            ),
         )
 
 
@@ -277,12 +422,15 @@ def parse_junit_xml(content: bytes) -> tuple[CaseResult, ...]:
         raise ValueError(f"test report is not valid XML: {exc}") from exc
     results: list[CaseResult] = []
     for case in root.iter("testcase"):
-        outcome, message = "passed", None
+        outcome, message, details = "passed", None, None
         for tag, value in (("failure", "failed"), ("error", "error"), ("skipped", "skipped")):
             child = case.find(tag)
             if child is not None:
-                text = (child.get("message") or child.text or "").strip()
+                body = (child.text or "").strip()
+                text = (child.get("message") or body).strip()
                 outcome, message = value, text[:MAX_MESSAGE_CHARS] or None
+                # The end of the pytest report names the failing location.
+                details = body[-MAX_DETAILS_CHARS:] or None
                 break
         try:
             duration = float(case.get("time") or 0)
@@ -291,7 +439,7 @@ def parse_junit_xml(content: bytes) -> tuple[CaseResult, ...]:
         if not math.isfinite(duration) or duration < 0:
             duration = 0.0
         results.append(CaseResult(
-            case.get("classname") or "", case.get("name") or "", outcome, duration, message
+            case.get("classname") or "", case.get("name") or "", outcome, duration, message, details
         ))
     return tuple(results)
 
@@ -341,11 +489,24 @@ def build_execution(
         else:
             status = "error"
             detail = f"pytest ended with exit code {code} without a usable result"
+    coverage: tuple[CoverageRecord, ...] = ()
+    if output.trace_json is not None:
+        listed = {item.path for item in inspection.files}
+        try:
+            coverage = tuple(
+                CoverageRecord(
+                    record.test_id,
+                    tuple(entry for entry in record.files if entry[0] in listed),
+                )
+                for record in parse_trace_json(output.trace_json)
+            )
+        except (KeyError, TypeError, ValueError):
+            coverage = ()
     return SuiteExecution(
         repository_head=inspection.head_commit, status=status, exit_code=output.exit_code,
         timed_out=output.timed_out, duration_seconds=round(output.duration_seconds, 3),
         command=output.command, discovered=discovered, tests=tests,
-        output_tail=output.output_tail, detail=detail,
+        output_tail=output.output_tail, detail=detail, coverage=coverage,
     )
 
 
@@ -420,9 +581,13 @@ class SubprocessPytestRunner:
 
         report = workspace / "junit.xml"
         log = workspace / "output.log"
+        trace = workspace / "trace.json"
+        plugins = workspace / "plugins"
+        plugins.mkdir()
+        (plugins / f"{TRACE_PLUGIN}.py").write_text(_TRACE_PLUGIN_SOURCE, encoding="utf-8")
         options = (
             "-m", "pytest", "-q", "--color=no", "-p", "no:cacheprovider",
-            "--rootdir", ".", "-o", "junit_family=xunit2",
+            "--rootdir", ".", "-o", "junit_family=xunit2", "-p", TRACE_PLUGIN,
         )
         command = (self._python, *options, f"--junitxml={report}", *self._extra_arguments)
         shown = (self._python, *options, REPORT_PLACEHOLDER, *self._extra_arguments)
@@ -445,11 +610,15 @@ class SubprocessPytestRunner:
         junit = None
         if not timed_out and report.is_file() and report.stat().st_size <= MAX_REPORT_BYTES:
             junit = report.read_bytes()
+        trace_json = None
+        if trace.is_file() and trace.stat().st_size <= MAX_TRACE_BYTES:
+            trace_json = trace.read_bytes()
         text = log.read_bytes().decode("utf-8", errors="replace")
         tail = text[-self._max_output_chars:] if self._max_output_chars else ""
         return RunOutput(
             exit_code=exit_code, timed_out=timed_out, duration_seconds=duration,
             junit_xml=junit, output_tail=tail, command=shown,
+            trace_json=trace_json,
         )
 
     @staticmethod
@@ -462,6 +631,8 @@ class SubprocessPytestRunner:
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONHASHSEED": "0",
             "PYTHONIOENCODING": "utf-8",
+            "APR_S4_ROOT": str(copy),
+            "APR_S4_TRACE": str(workspace / "trace.json"),
         }
         # HOME is private, so Python is pointed at the real per-user packages.
         user_base = site.getuserbase()
@@ -470,7 +641,7 @@ class SubprocessPytestRunner:
         for name in ("SYSTEMROOT", "LANG", "LC_ALL"):
             if name in os.environ:
                 environment[name] = os.environ[name]
-        paths = [str(copy)]
+        paths = [str(workspace / "plugins"), str(copy)]
         if (copy / "src").is_dir():
             paths.append(str(copy / "src"))
         environment["PYTHONPATH"] = os.pathsep.join(paths)
