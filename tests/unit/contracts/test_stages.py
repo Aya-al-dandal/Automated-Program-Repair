@@ -3,6 +3,7 @@ import dataclasses
 import pytest
 
 from apr.contracts.artefacts import ArtefactRef
+from apr.contracts.jobs import Verdict
 from apr.contracts.signals import Signal, SignalKind
 from apr.contracts.stages import Cost, Stage, StageContext, StageResult
 
@@ -198,6 +199,11 @@ def test_result_keeps_cost_and_signal():
 
     assert result.cost == Cost(tokens=5, calls=1)
     assert result.signal == signal
+
+
+def test_result_has_a_verdict_that_defaults_to_none():
+    assert StageResult().verdict is None
+    assert StageResult(verdict=Verdict.PLAUSIBLE).verdict is Verdict.PLAUSIBLE
 
 
 def test_result_rejects_outputs_that_are_not_a_tuple_or_list():

@@ -29,6 +29,7 @@ from typing import Protocol, runtime_checkable
 
 from apr.contracts.artefacts import ArtefactRef
 from apr.contracts.ids import JobId, StageId
+from apr.contracts.jobs import Verdict
 from apr.contracts.signals import Signal
 
 
@@ -146,6 +147,7 @@ class StageResult:
     outputs: tuple[ArtefactRef, ...] = ()
     cost: Cost = field(default_factory=Cost)
     signal: Signal | None = None
+    verdict: Verdict | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.outputs, (tuple, list)):
