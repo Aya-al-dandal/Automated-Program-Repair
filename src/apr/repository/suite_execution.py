@@ -16,6 +16,7 @@ import ast
 import math
 import os
 import signal
+import site
 import subprocess
 import sys
 import tempfile
@@ -462,6 +463,10 @@ class SubprocessPytestRunner:
             "PYTHONHASHSEED": "0",
             "PYTHONIOENCODING": "utf-8",
         }
+        # HOME is private, so Python is pointed at the real per-user packages.
+        user_base = site.getuserbase()
+        if user_base:
+            environment["PYTHONUSERBASE"] = user_base
         for name in ("SYSTEMROOT", "LANG", "LC_ALL"):
             if name in os.environ:
                 environment[name] = os.environ[name]
