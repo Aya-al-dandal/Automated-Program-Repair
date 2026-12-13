@@ -366,7 +366,7 @@ class SuiteExecution:
             output_tail=data["output_tail"],
             detail=data["detail"],
             coverage=tuple(
-                CoverageRecord.from_dict(item) for item in data.get("coverage", [])
+                CoverageRecord.from_dict(item) for item in (items("coverage") if "coverage" in data else [])
             ),
         )
 
