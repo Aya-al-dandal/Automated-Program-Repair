@@ -168,6 +168,9 @@ class StageResult:
         if self.signal is not None and not isinstance(self.signal, Signal):
             raise TypeError("signal must be a Signal or None")
 
+        if self.verdict is not None and not isinstance(self.verdict, Verdict):
+            raise TypeError("verdict must be a Verdict or None")
+
 
 @runtime_checkable
 class Stage(Protocol):

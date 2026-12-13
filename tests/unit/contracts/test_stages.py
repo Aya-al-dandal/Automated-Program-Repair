@@ -206,6 +206,12 @@ def test_result_has_a_verdict_that_defaults_to_none():
     assert StageResult(verdict=Verdict.PLAUSIBLE).verdict is Verdict.PLAUSIBLE
 
 
+@pytest.mark.parametrize("verdict", ["PLAUSIBLE", 1, True, object()])
+def test_result_rejects_a_verdict_that_is_not_a_verdict(verdict):
+    with pytest.raises(TypeError):
+        StageResult(verdict=verdict)
+
+
 def test_result_rejects_outputs_that_are_not_a_tuple_or_list():
     with pytest.raises(TypeError):
         StageResult(outputs=make_ref())
