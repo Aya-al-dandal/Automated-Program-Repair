@@ -516,7 +516,7 @@ def test_run_publishes_one_execution_artefact(tmp_path: Path) -> None:
     assert document["discovered"] == [{"path": "test_a.py", "name": "test_ok", "line": 1}]
     assert document["tests"][1] == {
         "classname": "test_a", "name": "test_bad", "outcome": "failed",
-        "duration_seconds": 0.02, "message": "assert 1 == 2",
+        "duration_seconds": 0.02, "message": "assert 1 == 2", "details": "trace",
     }
     assert document["output_tail"] == "1 failed"
 
@@ -679,3 +679,68 @@ def test_decode_and_encode_reject_wrong_types() -> None:
         decode_execution("{}")
     with pytest.raises(TypeError, match="SuiteExecution"):
         encode_execution({"status": "passed"})
+
+# --- per-test coverage --------------------------------------------------
+
+
+def test_real_run_records_the_lines_each_test_executes(tmp_path: Path) -> None:
+    files = {
+        "calc.py": "def add(a, b):\n    return a + b\n\n\ndef div(a, b):\n    return a / b\n",
+        "test_calc.py": (
+            "from calc import add, div\n\n\n"
+            "def test_add():\n    assert add(1, 2) == 3\n\n\n"
+            "def test_div():\n    assert div(1, 0) == 0\n"
+        ),
+    }
+    execution = run_real(tmp_path, files)
+
+    assert execution.status == "failed"
+    assert {record.test_id: dict(record.files) for record in execution.coverage} == {
+        "test_calc.py::test_add": {"calc.py": (2,), "test_calc.py": (5,)},
+        "test_calc.py::test_div": {"calc.py": (6,), "test_calc.py": (9,)},
+    }
+    failed = next(case for case in execution.tests if case.outcome == "failed")
+    assert failed.details and "calc.py:6: ZeroDivisionError" in failed.details
+
+
+def test_coverage_is_limited_to_listed_files(tmp_path: Path) -> None:
+    from apr.repository.suite_execution import CoverageRecord
+
+    inspection = inspect(tmp_path, PASSING)
+    trace = b'{"test_a.py::test_ok": {"test_a.py": [2, 2, 1], "created.py": [1]}}'
+    execution = build_execution(inspection, (), fake_output(trace_json=trace))
+
+    assert execution.coverage == (
+        CoverageRecord("test_a.py::test_ok", (("test_a.py", (1, 2)),)),
+    )
+    content = encode_execution(execution)
+    assert json.loads(content)["coverage"] == [
+        {"test": "test_a.py::test_ok", "files": {"test_a.py": [1, 2]}}
+    ]
+    assert decode_execution(content) == execution
+
+
+@pytest.mark.parametrize(
+    "trace",
+    [b"not json", b"[]", b'{"t": []}', b'{"t": {"a.py": [0]}}', b'{"t": {"a.py": "1"}}'],
+)
+def test_unusable_coverage_record_is_ignored(tmp_path: Path, trace: bytes) -> None:
+    execution = build_execution(inspect(tmp_path, PASSING), (), fake_output(trace_json=trace))
+    assert execution.coverage == ()
+    assert execution.status == "failed"
+
+
+def test_documents_without_coverage_are_still_read() -> None:
+    document = _valid_document()
+    del document["coverage"]
+    assert decode_execution(json.dumps(document).encode("utf-8")).coverage == ()
+
+
+@pytest.mark.parametrize(
+    "coverage",
+    [{}, ["t"], [{"test": "", "files": {}}], [{"test": "t", "files": {"a.py": ["1"]}}]],
+)
+def test_decode_rejects_malformed_coverage(coverage: object) -> None:
+    document = {**_valid_document(), "coverage": coverage}
+    with pytest.raises(PermanentStageError, match="malformed"):
+        decode_execution(json.dumps(document).encode("utf-8"))
