@@ -1,0 +1,5 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>New repair · Program Repair</title><link rel="stylesheet" href="/static/app.css"></head>
+<body><header class="top"></header><main id="main"><h1>New repair request</h1><div class="card"><form id="form" novalidate><label for="file">Python project (.zip)</label><input id="file" name="file" type="file" accept=".zip,application/zip" required><div class="hint">A ZIP archive of the project. Uploaded files are checked and are never run by the web server.</div><label for="description">Problem description (optional)</label><textarea id="description" name="description" maxlength="5000"></textarea><div id="msg"></div><div class="row"><button type="submit" id="submit">Submit request</button></div></form></div></main>
+<script type="module" src="/static/upload.js"></script></body></html>
