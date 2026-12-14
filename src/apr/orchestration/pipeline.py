@@ -22,6 +22,7 @@ class PipelineOrchestrator:
         definition: PipelineDefinition,
         job_store: JobStore,
         lease_seconds: float,
+        verdict_stage_id: str | None = None,
     ) -> None:
         if not isinstance(stages, Mapping):
             raise TypeError("stages must be a mapping")
@@ -49,11 +50,32 @@ class PipelineOrchestrator:
         if not math.isfinite(lease_seconds) or lease_seconds <= 0:
             raise ValueError("lease_seconds must be finite and greater than zero")
 
+        if verdict_stage_id is not None and not isinstance(
+            verdict_stage_id, str
+        ):
+            raise TypeError("verdict_stage_id must be a string")
+
+        if verdict_stage_id is not None:
+            execution_order = definition.execution_order
+
+            if verdict_stage_id not in execution_order:
+                raise ValueError(
+                    f"verdict_stage_id {verdict_stage_id!r} "
+                    "is not a stage of the pipeline"
+                )
+
+            if verdict_stage_id != execution_order[-1]:
+                raise ValueError(
+                    f"verdict_stage_id {verdict_stage_id!r} "
+                    "must be the last stage in the execution order"
+                )
+
         self._stages = dict(stages)
         self._definition = definition
         self._stage_order = definition.execution_order
         self._job_store = job_store
         self._lease_seconds = lease_seconds
+        self._verdict_stage_id = verdict_stage_id
 
     def run(self, *, job_id: str, worker_id: str) -> None:
         """Claim a job and run its stages in the configured order."""
@@ -103,6 +125,8 @@ class PipelineOrchestrator:
                     raise TypeError(
                         f"Stage {stage_id!r} must return a StageResult"
                     )
+
+                self._check_verdict_contract(stage_id, result)
             except PermanentStageError as error:
                 self._job_store.fail(
                     job_id,
@@ -132,3 +156,24 @@ class PipelineOrchestrator:
                 fencing_token=fencing_token,
                 stage_id=stage_id,
             )
+
+            if stage_id == self._verdict_stage_id:
+                self._job_store.complete(
+                    job_id,
+                    fencing_token=fencing_token,
+                    verdict=result.verdict,
+                )
+
+    def _check_verdict_contract(
+        self, stage_id: str, result: StageResult
+    ) -> None:
+        """Only the verdict stage may return a verdict, and it must."""
+
+        if self._verdict_stage_id is None:
+            return
+
+        if stage_id == self._verdict_stage_id:
+            if result.verdict is None:
+                raise ValueError(f"Stage {stage_id!r} must return a verdict")
+        elif result.verdict is not None:
+            raise ValueError(f"Stage {stage_id!r} must not return a verdict")

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from apr.contracts.errors import PermanentStageError
-from apr.contracts.jobs import JobState
+from apr.contracts.jobs import JobState, Verdict
 from apr.contracts.stages import StageResult
 from apr.jobs.store import StaleClaimError
 from apr.orchestration import PipelineOrchestrator
@@ -160,3 +160,55 @@ def test_worker_that_lost_the_job_is_rejected_and_does_not_corrupt_it(
         "job-1", fencing_token=stage_a.second_grant.fencing_token, stage_id="A"
     )
     assert resumed.state is JobState.RUNNING
+
+
+class VerdictStage:
+    """Final stage that returns the given verdict."""
+
+    def __init__(self, verdict):
+        self.verdict = verdict
+
+    def run(self, context):
+        return StageResult(verdict=self.verdict)
+
+
+def _run_with_verdict(store, verdict):
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="S9"),
+            StageDefinition(stage_id="S10", dependencies=("S9",)),
+        ),
+    )
+    store.create("job-1")
+
+    PipelineOrchestrator(
+        stages={
+            "S9": RecordingStage("S9", []),
+            "S10": VerdictStage(verdict),
+        },
+        definition=definition,
+        job_store=store,
+        lease_seconds=60,
+        verdict_stage_id="S10",
+    ).run(job_id="job-1", worker_id="worker-1")
+
+    return store.get("job-1")
+
+
+def test_full_run_completes_the_job_with_the_verdict_in_the_store(store):
+    status = _run_with_verdict(store, Verdict.PLAUSIBLE)
+
+    assert status.state is JobState.COMPLETED
+    assert status.verdict is Verdict.PLAUSIBLE
+    assert status.current_stage is None
+    assert status.last_completed_stage == "S10"
+    assert status.error is None
+
+
+@pytest.mark.parametrize("verdict", [Verdict.REJECTED, Verdict.NEEDS_REVIEW])
+def test_a_negative_verdict_still_ends_completed_not_failed(store, verdict):
+    status = _run_with_verdict(store, verdict)
+
+    assert status.state is JobState.COMPLETED
+    assert status.verdict is verdict
+    assert status.error is None

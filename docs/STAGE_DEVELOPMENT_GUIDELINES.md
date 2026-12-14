@@ -151,7 +151,9 @@ The current implementation also validates the relevant field types, copies the e
 
 **Required:** Stage authors must not update the job record directly. Job-state transitions belong to the execution backbone/Orchestrator.
 
-**Open:** The exact mechanism by which the S18.1 verdict is communicated to the Orchestrator and persisted in the job record has not yet been specified in the inspected code.
+**Implemented:** The final stage (S18.1) returns its decision in `StageResult.verdict` (a `Verdict`). Every other stage must leave `verdict` as `None`. When the Orchestrator is configured with `verdict_stage_id` (which must be the last stage in the execution order), it checks this rule and, after recording the stage as completed, calls `JobStore.complete(..., verdict=...)`. A stage that breaks the rule (the final stage with no verdict, or another stage with one) fails the job as a permanent error. `PLAUSIBLE`, `REJECTED` and `NEEDS_REVIEW` all end the job as `COMPLETED`.
+
+**Open:** If the process stops between recording the last stage and `complete()`, recovery is not yet designed (checkpoints and resume are a later step).
 
 ## 7. Signals, loops, and feedback
 

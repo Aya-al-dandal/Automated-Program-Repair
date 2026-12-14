@@ -43,10 +43,11 @@ test fakes) and is not returned by the interface.
 Times are timezone-aware UTC datetimes. The store takes its clock when it
 is constructed, so lease expiry can be tested without waiting.
 
+The verdict reaches the job record through the Orchestrator: S18.1 returns
+it in StageResult.verdict and the Orchestrator passes it to complete().
+
 Not decided yet (do not rely on any behaviour here):
 
-* How the S18.1 verdict reaches the Orchestrator. complete() only
-  receives it as an argument.
 * How parallel stages are shown. JobRecord has a single current_stage.
 * Lease duration and any other time value.
 * How stage results and checkpoints are stored.

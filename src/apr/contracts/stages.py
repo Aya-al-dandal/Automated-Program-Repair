@@ -8,14 +8,16 @@ returning a result that says it failed.
 A stage never decides which stage runs next and never calls another
 stage. If it needs a loop to repeat, it returns a Signal.
 
+The final stage (S18.1) returns its decision in StageResult.verdict. Every
+other stage leaves verdict as None. The Orchestrator enforces this when it
+is given a verdict stage, and then completes the job with that verdict.
+
 Not decided yet (do not rely on any behaviour here):
 
 * How stage configuration, such as a context-token budget, reaches a
   stage.
 * Whether a Signal alone is enough feedback for a repeated stage, or
   more is needed.
-* How the S18.1 verdict reaches the job record. StageResult has no
-  verdict field.
 * Whether the Orchestrator checks that a result's outputs belong to the
   right job and stage. This module does not.
 """

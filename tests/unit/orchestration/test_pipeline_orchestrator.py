@@ -4,10 +4,13 @@ from unittest.mock import Mock
 import pytest
 
 from apr.contracts.artefacts import ArtefactRef
+from apr.contracts.jobs import Verdict
 from apr.contracts.errors import PermanentStageError, TransientStageError
 from apr.contracts.stages import StageResult
 from apr.jobs.store import (
     ClaimGrant,
+    InvalidTransitionError,
+    JobNotFoundError,
     JobStore,
     LeaseExpiredError,
     StaleClaimError,
@@ -744,4 +747,217 @@ def test_no_later_stage_runs_after_a_store_ownership_error(
 
     assert raised.value is error
     assert events == ["A"]
+    job_store.fail.assert_not_called()
+
+
+@pytest.mark.parametrize("verdict_stage_id", [1, True, ["S9"], object()])
+def test_orchestrator_rejects_a_verdict_stage_id_that_is_not_a_string(
+    verdict_stage_id,
+):
+    definition = PipelineDefinition(stages=(StageDefinition(stage_id="S9"),))
+
+    with pytest.raises(TypeError, match="verdict_stage_id must be a string"):
+        PipelineOrchestrator(
+            stages={"S9": RecordingStage("S9", [], StageResult())},
+            definition=definition,
+            job_store=Mock(spec=JobStore),
+            lease_seconds=60,
+            verdict_stage_id=verdict_stage_id,
+        )
+
+
+def _two_stage_orchestrator(verdict_stage_id):
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="S9"),
+            StageDefinition(stage_id="S10", dependencies=("S9",)),
+        ),
+    )
+    return PipelineOrchestrator(
+        stages={
+            "S9": RecordingStage("S9", [], StageResult()),
+            "S10": RecordingStage("S10", [], StageResult()),
+        },
+        definition=definition,
+        job_store=Mock(spec=JobStore),
+        lease_seconds=60,
+        verdict_stage_id=verdict_stage_id,
+    )
+
+
+def test_orchestrator_rejects_a_verdict_stage_id_unknown_to_the_pipeline():
+    with pytest.raises(
+        ValueError, match="verdict_stage_id 'S99' is not a stage of the pipeline"
+    ):
+        _two_stage_orchestrator("S99")
+
+
+def test_orchestrator_rejects_a_verdict_stage_that_is_not_the_last_stage():
+    with pytest.raises(
+        ValueError, match="verdict_stage_id 'S9' must be the last stage"
+    ):
+        _two_stage_orchestrator("S9")
+
+
+def test_orchestrator_accepts_the_last_stage_as_the_verdict_stage():
+    orchestrator = _two_stage_orchestrator("S10")
+
+    assert orchestrator is not None
+
+
+# --- the verdict of the final stage completes the job -----------------
+
+
+def _verdict_pipeline(verdicts, verdict_stage_id="S10", events=None):
+    """Two stages, S9 then S10; each returns the verdict given for it."""
+    events = [] if events is None else events
+    job_store = Mock(spec=JobStore)
+    job_store.claim.return_value = ClaimGrant(
+        job_id="job-1",
+        worker_id="worker-1",
+        fencing_token=7,
+        lease_expires_at=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
+    )
+    for method in (
+        "set_current_stage",
+        "mark_stage_completed",
+        "complete",
+        "fail",
+    ):
+        getattr(job_store, method).side_effect = (
+            lambda *a, _m=method, **k: events.append(f"store.{_m}")
+        )
+    stages = {
+        stage_id: RecordingStage(
+            stage_id, events, StageResult(verdict=verdicts.get(stage_id))
+        )
+        for stage_id in ("S9", "S10")
+    }
+    definition = PipelineDefinition(
+        stages=(
+            StageDefinition(stage_id="S9"),
+            StageDefinition(stage_id="S10", dependencies=("S9",)),
+        ),
+    )
+    orchestrator = PipelineOrchestrator(
+        stages=stages,
+        definition=definition,
+        job_store=job_store,
+        lease_seconds=60,
+        verdict_stage_id=verdict_stage_id,
+    )
+    return orchestrator, job_store, events
+
+
+def test_final_stage_verdict_completes_the_job():
+    orchestrator, job_store, _ = _verdict_pipeline(
+        {"S10": Verdict.PLAUSIBLE}
+    )
+
+    orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    job_store.complete.assert_called_once_with(
+        "job-1", fencing_token=7, verdict=Verdict.PLAUSIBLE
+    )
+    job_store.fail.assert_not_called()
+
+
+def test_the_job_is_completed_only_after_the_last_stage_is_recorded():
+    orchestrator, _, events = _verdict_pipeline({"S10": Verdict.PLAUSIBLE})
+
+    orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    assert events == [
+        "store.set_current_stage",
+        "S9",
+        "store.mark_stage_completed",
+        "store.set_current_stage",
+        "S10",
+        "store.mark_stage_completed",
+        "store.complete",
+    ]
+
+
+@pytest.mark.parametrize("verdict", list(Verdict))
+def test_every_verdict_completes_the_job_and_none_fails_it(verdict):
+    orchestrator, job_store, _ = _verdict_pipeline({"S10": verdict})
+
+    orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    job_store.complete.assert_called_once_with(
+        "job-1", fencing_token=7, verdict=verdict
+    )
+    job_store.fail.assert_not_called()
+
+
+def test_without_a_verdict_stage_the_job_is_not_completed():
+    orchestrator, job_store, _ = _verdict_pipeline(
+        {"S10": Verdict.PLAUSIBLE}, verdict_stage_id=None
+    )
+
+    orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    job_store.complete.assert_not_called()
+
+
+def test_final_stage_without_a_verdict_fails_the_job():
+    orchestrator, job_store, _ = _verdict_pipeline({})
+
+    orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    job_store.complete.assert_not_called()
+    job_store.fail.assert_called_once()
+    error = job_store.fail.call_args.kwargs["error"]
+    assert error["type"] == "ValueError"
+    assert error["kind"] == "permanent"
+    assert error["message"] == "Stage 'S10' must return a verdict"
+    assert error["stage_id"] == "S10"
+
+
+def test_non_final_stage_returning_a_verdict_fails_the_job():
+    orchestrator, job_store, events = _verdict_pipeline(
+        {"S9": Verdict.PLAUSIBLE, "S10": Verdict.PLAUSIBLE}
+    )
+
+    orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    assert "S10" not in events
+    job_store.complete.assert_not_called()
+    error = job_store.fail.call_args.kwargs["error"]
+    assert error["type"] == "ValueError"
+    assert error["message"] == "Stage 'S9' must not return a verdict"
+    assert error["stage_id"] == "S9"
+
+
+def test_stale_claim_when_recording_the_final_stage_does_not_complete_or_fail():
+    orchestrator, job_store, _ = _verdict_pipeline({"S10": Verdict.PLAUSIBLE})
+    error = StaleClaimError("token is not current")
+    job_store.mark_stage_completed.side_effect = _fails_on_call(2, error)
+
+    with pytest.raises(StaleClaimError) as raised:
+        orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    assert raised.value is error
+    job_store.complete.assert_not_called()
+    job_store.fail.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        StaleClaimError("token is not current"),
+        InvalidTransitionError("job is not running"),
+        JobNotFoundError("no such job"),
+    ],
+)
+def test_errors_from_complete_are_reraised_unchanged_and_never_fail_the_job(
+    error,
+):
+    orchestrator, job_store, _ = _verdict_pipeline({"S10": Verdict.PLAUSIBLE})
+    job_store.complete.side_effect = error
+
+    with pytest.raises(type(error)) as raised:
+        orchestrator.run(job_id="job-1", worker_id="worker-1")
+
+    assert raised.value is error
     job_store.fail.assert_not_called()
