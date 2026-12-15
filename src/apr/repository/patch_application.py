@@ -164,6 +164,9 @@ def parse_unified_diff(text: str) -> tuple[FilePatch, ...]:
     if not text.strip():
         raise PatchRejected("empty_patch", "The patch is empty")
     lines = text.replace("\r\n", "\n").split("\n")
+    if lines[-1] == "":
+        # The newline that ends the patch is not a line of its own.
+        lines.pop()
     patches: list[FilePatch] = []
     index = 0
     while index < len(lines):
