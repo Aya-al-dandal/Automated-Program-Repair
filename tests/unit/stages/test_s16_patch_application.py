@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tarfile
 from pathlib import Path
@@ -161,12 +162,12 @@ def snapshot(root: Path) -> dict[str, bytes]:
     }
 
 
-def patch_context(store, content: bytes, *, iteration: int = 0, key: str = PATCH_INPUT_KEY):
+def patch_context(store, content: bytes, *, iteration: int = 0, name: str = PATCH_NAME):
     ref = store.write(
-        job_id=JOB, stage_id="S15", name=PATCH_NAME, iteration=iteration,
+        job_id=JOB, stage_id="S15", name=name, iteration=iteration,
         content=content, media_type=PATCH_MEDIA_TYPE,
     )
-    return StageContext(job_id=JOB, stage_id="S16", iteration=iteration, inputs={key: ref})
+    return StageContext(job_id=JOB, stage_id="S16", iteration=iteration, inputs={f"S15.{name}": ref})
 
 
 def make_stage(store, root, git, **options) -> PatchApplicationStage:
@@ -891,7 +892,7 @@ def test_stage_reads_another_patch_format_through_its_decoder(tmp_path):
         patch_input_key=key,
         patch_decoder=lambda content: CandidatePatch(content.decode("utf-8")),
     )
-    result = stage.run(patch_context(store, FIX.encode(), key=key))
+    result = stage.run(patch_context(store, FIX.encode(), name="patch.diff"))
     assert outcome(store, result).status == "applied"
     with pytest.raises(PermanentStageError):
         stage.run(patch_context(store, FIX.encode()))
@@ -1005,3 +1006,45 @@ def test_patched_copy_agrees_with_the_s1_manifest_and_fixes_the_defect(tmp_path)
     with pytest.raises(ValueError):
         patched["div"](1, 0)
     assert patched["div"](6, 3) == 2
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs Git")
+def test_stage_applies_a_diff_written_by_git(tmp_path):
+    root = (tmp_path / "repo").resolve()
+    root.mkdir()
+    (root / "calc.py").write_text(CALC)
+    (root / "old.txt").write_text("old\n")
+
+    def git(*arguments: str) -> str:
+        options = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        options += ["-c", "commit.gpgsign=false"]
+        done = subprocess.run(
+            ["git", *options, *arguments], cwd=root, check=True, capture_output=True, text=True
+        )
+        return done.stdout
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "initial")
+    (root / "calc.py").write_text(FIXED)
+    (root / "old.txt").unlink()
+    (root / "new.py").write_text("X = 1\n")
+    git("add", "-A")
+    diff = git("diff", "--cached")
+    git("reset", "-q", "--hard")
+
+    store = MemoryArtefactStore()
+    head = git("rev-parse", "HEAD").strip()
+    context = patch_context(store, encode_candidate_patch(CandidatePatch(diff, head)))
+    stage = PatchApplicationStage(artefact_store=store, repository_locator=lambda job_id: root)
+    result = stage.run(context)
+
+    application = outcome(store, result)
+    assert application.status == "applied"
+    assert [(change.path, change.action) for change in application.changes] == [
+        ("calc.py", "modified"), ("new.py", "created"), ("old.txt", "deleted"),
+    ]
+    assert read_copy_archive(store.read(result.outputs[1])) == {
+        "calc.py": FIXED.encode(), "new.py": b"X = 1\n",
+    }
+    assert git("status", "--porcelain") == ""
